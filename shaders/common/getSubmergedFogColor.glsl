@@ -1,3 +1,8 @@
+#ifndef YS_GET_SUBMERGED_FOG_COLOR_GLSL
+#define YS_GET_SUBMERGED_FOG_COLOR_GLSL
+
+#include "/common/math.glsl"
+
 vec3 getSubmergedFogColor(int eyeMedium, vec3 baseFogColor) {
    if (eyeMedium == 2) {
       // Some drivers/runtime paths feed an overly bright or neutral fogColor
@@ -19,3 +24,5 @@ vec3 getSubmergedFogColor(int eyeMedium, vec3 baseFogColor) {
 
    return baseFogColor;
 }
+
+#endif

@@ -1,24 +1,36 @@
+#include "/common/atmosphere_fog.glsl"
+#include "/common/nether_atmosphere.glsl"
+
+// A collapsed loader range is a boundary, not 0/0 at its endpoint.
+float getRuntimeDistanceFog(float distanceToSurface, float start, float end) {
+   if (end == start) return step(end, distanceToSurface);
+   return rescale(distanceToSurface, start, end);
+}
+
 float getFogMix(vec3 worldPos) {
-#if MC_VERSION >= 11300 && defined ENABLE_FOG
-   float len = fogShape == 1 ? max(length(worldPos.xz), abs(worldPos.y)) : length(worldPos);
+#if defined(ENABLE_FOG)
+   #if defined(IS_IRIS) || !defined(MC_VERSION) || MC_VERSION >= 11300
+      float len = fogShape == 1 ? max(length(worldPos.xz), abs(worldPos.y)) : length(worldPos);
+      float runtimeFogStart = fogStart;
+      float runtimeFogEnd = fogEnd;
+   #else
+      float len = length(worldPos);
+      float runtimeFogStart = gl_Fog.start;
+      float runtimeFogEnd = gl_Fog.end;
+   #endif
 
    #if defined gbuffers_clouds
 
-      // Always use horizontal (XZ) distance for clouds.
-      // The vertical offset to cloud level (~128 blocks above the player) makes
-      // the 3D distance huge even for nearby clouds, causing them to be fully
-      // fogged and creating a hard circular cutout at the edge of the fog band.
-      // Keep the fade much farther out than normal terrain fog so vanilla clouds
-      // dissolve softly instead of dying near the camera.
+      // Use the same aerial perspective for both cloud renderers. Horizontal
+      // distance keeps clouds overhead from dissolving because of altitude.
       float hLen = length(worldPos.xz);
       float posHeight = clamp(worldPos.y / max(length(worldPos), 0.001), 0.0, 1.0);
-      float horizonMask = 1.0 - smoothstep(0.05, 0.28, posHeight);
-      float cloudFogRange = clamp(max(far, 1.0) * 3.5, 640.0, 1920.0);
-      float effectiveRange = cloudFogRange * mix(1.0, 0.84, horizonMask);
-      float normalizedDist = clamp(hLen / max(effectiveRange, 1.0), 0.0, 2.0);
-      float opticalDepth = pow(normalizedDist, mix(1.90, 1.20, horizonMask))
-                         * mix(0.82, 1.45, horizonMask);
-      return 1.0 - exp(-opticalDepth);
+      #if defined(IS_IRIS) || !defined(MC_VERSION) || MC_VERSION >= 11300
+         float cloudFogEnd = fogEnd;
+      #else
+         float cloudFogEnd = far;
+      #endif
+      return getAtmosphereCloudFog(hLen, posHeight, far, cloudFogEnd);
 
    #elif defined OVERWORLD
 
@@ -27,49 +39,35 @@ float getFogMix(vec3 worldPos) {
       // below is only meant for open-air overworld atmosphere and makes
       // submerged vision almost perfectly clear.
       if (isEyeInWater != 0) {
-         return rescale(len, fogStart, fogEnd);
+         #if !defined(IS_IRIS) && defined(MC_VERSION) && MC_VERSION < 11300
+            return smoothstep(0.0, isEyeInWater == 2 ? 2.5 : 32.0, len);
+         #else
+            return getRuntimeDistanceFog(len, runtimeFogStart, runtimeFogEnd);
+         #endif
       }
 
-      // Keep sliders independent:
-      // - OVERWORLD_FOG_* (main fog): base fog wall distance
-      // - TRANSITION_FOG (named OVERWORLD_FOG_MIN in this pack): persistent soft haze
-      float baseFog = clamp(OVERWORLD_FOG_MAX, 0.0, 1.0);          // 0=foggy, 1=clear
-      float transitionFog = clamp(1.0 - OVERWORLD_FOG_MIN, 0.0, 1.0); // 0=off, 1=max
+      return getOverworldAerialFog(len, worldPos.y, far, timeAngle, rainStrength);
 
-      // Mild rain influence only, to avoid rain "white veil".
-      baseFog = min(baseFog, 1.0 - rainStrength * 0.35);
-
-      float farPlane = max(far, 1.0);
-
-      // Main fog wall (controls chunk-edge masking strength).
-      float fogBase = rescale(len, 0.9 * baseFog * farPlane, farPlane);
-
-      // Always-on soft transition haze, similar to Miniature feel.
-      float softBandStart = mix(0.92, 0.48, transitionFog) * farPlane;
-      float transitionHaze = rescale(len, softBandStart, farPlane) * (0.06 + 0.42 * transitionFog);
-
-      // Extra very soft long-distance veil to remove hard render boundary.
-      float distanceHaze = (0.0008 + 0.0014 * transitionFog) * max(0.0, len - 96.0);
-      distanceHaze *= mix(1.0, 0.90, rainStrength);
-
-      // Extra fade right at render edge to fully hide chunk silhouettes.
-      float edgeMask = smoothstep(0.90 * farPlane, farPlane, len);
-      float edgeBoost = edgeMask * (0.22 + 0.22 * transitionFog);
-
-      // Rain should hide far landscape more aggressively, but only at distance.
-      float rainFarMask = smoothstep(0.55 * farPlane, farPlane, len);
-      float rainBoost = rainStrength * rainFarMask * (0.12 + 0.16 * transitionFog);
-
-      return min(1.0, fogBase + transitionHaze + distanceHaze + edgeBoost + rainBoost);
-
-   #elif defined THE_END
+   #elif defined(THE_END) || defined(END)
 
       if (isEyeInWater != 0) {
-         return rescale(len, fogStart, fogEnd);
+         #if !defined(IS_IRIS) && defined(MC_VERSION) && MC_VERSION < 11300
+            return smoothstep(0.0, isEyeInWater == 2 ? 2.5 : 32.0, len);
+         #else
+            return getRuntimeDistanceFog(len, runtimeFogStart, runtimeFogEnd);
+         #endif
       }
 
       float farPlane = max(far, 1.0);
-      float vanillaFog = rescale(len, fogStart, fogEnd);
+      #if !defined(IS_IRIS) && defined(MC_VERSION) && MC_VERSION < 11300
+         float endFloor = farPlane * 0.75;
+         if (runtimeFogEnd < endFloor) {
+            runtimeFogEnd = endFloor;
+            runtimeFogStart = max(runtimeFogStart, endFloor * 0.25);
+         }
+         runtimeFogStart = min(runtimeFogStart, runtimeFogEnd * 0.85);
+      #endif
+      float vanillaFog = getRuntimeDistanceFog(len, runtimeFogStart, runtimeFogEnd);
 
       // The End needs a persistent distance veil even when the runtime reports
       // a very weak fog range, otherwise the sky and terrain separate visually.
@@ -81,11 +79,29 @@ float getFogMix(vec3 worldPos) {
 
    #elif defined THE_NETHER
 
-      return rescale(len, fogStart, fogEnd * (isEyeInWater == 0 ? NETHER_FOG : 1.0));
+      if (isEyeInWater != 0) {
+         #if !defined(IS_IRIS) && defined(MC_VERSION) && MC_VERSION < 11300
+            return smoothstep(0.0, isEyeInWater == 2 ? 2.5 : 32.0, len);
+         #else
+            return getRuntimeDistanceFog(len, runtimeFogStart, runtimeFogEnd);
+         #endif
+      }
+      #if !defined(IS_IRIS) && defined(MC_VERSION) && MC_VERSION < 11300
+         if (runtimeFogEnd <= 1.0) {
+            runtimeFogEnd = min(max(far, 16.0), 192.0) * 0.5;
+            runtimeFogStart = runtimeFogEnd * 0.1;
+         }
+      #endif
+      return getNetherAirFogDistance(len, runtimeFogStart, runtimeFogEnd);
 
    #else
 
-      return rescale(len, fogStart, fogEnd);
+      #if !defined(IS_IRIS) && defined(MC_VERSION) && MC_VERSION < 11300
+         if (isEyeInWater != 0) {
+            return smoothstep(0.0, isEyeInWater == 2 ? 2.5 : 32.0, len);
+         }
+      #endif
+      return getRuntimeDistanceFog(len, runtimeFogStart, runtimeFogEnd);
 
    #endif
 #else

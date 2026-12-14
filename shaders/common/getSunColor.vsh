@@ -1,4 +1,4 @@
-vec3 getSunColor() {
+vec3 getSunColor(float skyLight) {
    float x    = worldTime * NORMALIZE_TIME;
    float y    = x > SUNRISE ? (x - 1.0) - NOON : x - NOON;
    bool isDay = x > SUNRISE || x < SUNSET;
@@ -11,5 +11,5 @@ vec3 getSunColor() {
    sunColor *= clamp(0.1*(gbufferModelViewInverse * vec4(shadowLightPosition, 1.0)).y - 0.4453, 0.0, 1.0);
 
    // reduce color burn on dark spots
-   return mix(vec3(length(sunColor)), sunColor, lightUV.t);
+   return mix(vec3(length(sunColor)), sunColor, skyLight);
 }

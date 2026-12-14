@@ -1,5 +1,5 @@
-#if MC_VERSION >= 1800
 #version 120
+#if MC_VERSION >= 1800
 
 #define OVERWORLD
 

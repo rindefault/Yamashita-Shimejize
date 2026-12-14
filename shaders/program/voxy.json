@@ -1,0 +1,70 @@
+#include "/common/reflection_setting.glsl"
+
+{
+    "version": 1,
+    "excludeLodsFromVanillaDepth": false,
+    "skipShaderDepthHackFix": false,
+    #ifdef YS_END_BLOOM_FOREGROUND_ONLY
+    "opaqueDrawBuffers": [0, 2, 7, 8],
+    #elif defined(YS_END_BLOOM_FOREGROUND)
+    "opaqueDrawBuffers": [0, 2, 7, 1],
+    #else
+    "opaqueDrawBuffers": [0, 2, 7],
+    #endif
+    #if REFLECTIONS > 0
+    #ifdef YS_END_BLOOM_FOREGROUND
+    "translucentDrawBuffers": [0, 2, 6, 7, 8, 9, 3, 1],
+    #else
+    "translucentDrawBuffers": [0, 2, 6, 7, 8, 9, 3],
+    #endif
+    #elif defined(YS_END_BLOOM_FOREGROUND_ONLY)
+    "translucentDrawBuffers": [0, 2, 7, 3, 8],
+    #else
+    "translucentDrawBuffers": [0, 2, 7, 3],
+    #endif
+    "blending": {
+        "-1": "off",
+        "0": "SRC_ALPHA ONE_MINUS_SRC_ALPHA ONE ONE_MINUS_SRC_ALPHA",
+        "1": "ONE ONE_MINUS_SRC_ALPHA ZERO ONE"
+        #if REFLECTIONS > 0
+        , "4": "SRC_ALPHA ONE_MINUS_SRC_ALPHA ONE ONE_MINUS_SRC_ALPHA"
+        , "5": "ONE ONE_MINUS_SRC_ALPHA ONE ONE_MINUS_SRC_ALPHA"
+        , "6": "ONE ONE_MINUS_SRC_ALPHA ZERO ONE"
+        #ifdef YS_END_BLOOM_FOREGROUND
+        , "7": "SRC_ALPHA ONE_MINUS_SRC_ALPHA ONE ONE_MINUS_SRC_ALPHA"
+        #endif
+        #else
+        , "3": "ONE ONE_MINUS_SRC_ALPHA ZERO ONE"
+        #ifdef YS_END_BLOOM_FOREGROUND_ONLY
+        , "4": "SRC_ALPHA ONE_MINUS_SRC_ALPHA ONE ONE_MINUS_SRC_ALPHA"
+        #endif
+        #endif
+    },
+    "uniforms": [
+        "fogColor",
+        "skyColor",
+        "fogStart",
+        "fogEnd",
+        "fogShape",
+        "far",
+        "rainStrength",
+        "rainFactor",
+        "timeAngle",
+        "runtimeSkyFogAccess",
+        "upPosition",
+        "sunPosition",
+        "viewWidth",
+        "viewHeight",
+        "isEyeInWater",
+        "nightVision",
+        "blindness",
+        "darknessFactor",
+        "darknessLightFactor",
+        "screenBrightness",
+        "vxRenderDistance",
+        "vxProjInv"
+    ],
+    "samplers": {
+        "lightmap": "sampler2D"
+    }
+}

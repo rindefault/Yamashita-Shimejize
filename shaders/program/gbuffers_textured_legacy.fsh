@@ -1,6 +1,8 @@
 #define gbuffers_textured_legacy
 
 #include "/shader.h"
+#define YS_CUSTOM_TEXTURES_GBUFFERS
+#include "/common/custom_textures.glsl"
 
 uniform vec3 cameraPosition;
 uniform sampler2D lightmap;
@@ -8,17 +10,14 @@ uniform sampler2D lightmap;
 uniform mat4 gbufferModelView;
 uniform mat4 gbufferModelViewInverse;
 uniform mat4 gbufferProjectionInverse;
+uniform mat4 gbufferProjection;
 
 uniform float rainStrength;
 uniform float rainFactor;
-uniform float wetness;
-uniform float isCold;
-uniform float isWarm;
 uniform float darknessLightFactor;
 uniform float screenBrightness;
 uniform float timeAngle;
 uniform float frameTimeCounter;
-uniform int worldTime;
 uniform int entityId;
 uniform int isEyeInWater;
 uniform int renderStage;
@@ -27,13 +26,10 @@ uniform vec3 fogColor;
 uniform vec3 skyColor;
 uniform vec4 entityColor;
 uniform float far;
-uniform ivec2 eyeBrightness;
-uniform ivec2 eyeBrightnessSmooth;
 
 uniform float viewHeight;
 uniform float viewWidth;
 uniform sampler2D noisetex;
-uniform vec3 shadowLightPosition;
 
 float torchStrength;
 
@@ -42,19 +38,12 @@ varying vec3 sunVec;
 varying vec2 lmcoord;
 varying vec3 normal;
 varying float fogMix;
-varying float isLava;
 varying vec2 lightUV;
 varying vec2 texUV;
 varying vec3 worldPos;
 varying vec4 color;
 varying vec4 attrColor;
 varying float foliageWindMask;
-varying float hotSourceMask;
-varying float hotGlowSourceMask;
-
-#ifdef GLOWING_ORES
-varying float isOre;
-#endif
 
 #ifdef HAND_DYNAMIC_LIGHTING
 uniform int heldBlockLightValue;
@@ -68,38 +57,72 @@ uniform int heldBlockLightValue2;
 const int passType = PASS_TEXTURED;
 
 #include "/common/transformations.fsh"
+#if defined(IS_GBUFFERS_ENTITIES) && defined(YS_SHADOW_MAP_ACTIVE)
+#include "/common/entity_texel.glsl"
+#endif
 #include "/common/getTorchStrength.vsh"
 #include "/common/getTorchColor.fsh"
 #include "/common/getSkyAndFogColors.fsh"
 #include "/common/getLightColor.fsh"
 #include "/common/getSubmergedFogColor.glsl"
+#include "/common/blindness_fog.glsl"
+#include "/common/atmosphere_fog.glsl"
 #include "/common/effect_metadata.glsl"
+#include "/common/emissive_surface.glsl"
 #include "/common/rain_particle_splash.glsl"
+#include "/common/late_entity_cloud.glsl"
 
 #ifndef MC_RENDER_STAGE_WORLD_BORDER
    #define MC_RENDER_STAGE_WORLD_BORDER 22
 #endif
 
-#ifdef ENABLE_SHADOWS
+#ifdef YS_SHADOW_DATA_ACTIVE
 uniform mat4 shadowModelView;
 uniform mat4 shadowProjection;
+uniform sampler2D shadowtex0;
 uniform sampler2D shadowtex1;
+uniform sampler2D shadowcolor0;
+#include "/common/shadow_sampling.glsl"
+#endif
 
+#ifdef YS_DIRECTIONAL_LIGHT_ACTIVE
 varying vec3 sunColor;
 varying float diffuse;
 
 #include "/common/getSunStrength.fsh"
 #endif
 
+#include "/common/particle_shadow.glsl"
+#include "/common/particle_opacity.glsl"
+
+#if ENABLE_WATER_CAUSTICS > 0 && defined(OVERWORLD)
+#include "/common/underwater_surface_lighting.glsl"
+#endif
+
 #define fragColor0 gl_FragData[0]
 #define hotMaskOut gl_FragData[1]
 #define infoOut gl_FragData[2]
+#include "/common/end_bloom_geometry.glsl"
+#if defined(IS_IRIS) || !defined(MC_VERSION) || MC_VERSION >= 11605
+#ifndef YS_END_BLOOM_FOREGROUND
+#if defined(OVERWORLD) && defined(DISTANT_HORIZONS) && REFLECTIONS > 0
+/* RENDERTARGETS: 0,2,7,9,14 */
+#define dhWaterOverlayOut gl_FragData[4]
+#elif REFLECTIONS > 0
+/* RENDERTARGETS: 0,2,7,9 */
+#else
+/* DRAWBUFFERS:027 */
+#endif
+#endif
+#else
+/* DRAWBUFFERS:027 */
+#endif
+#if REFLECTIONS > 0 && defined(YS_EXTENDED_MRT)
+#define waterPayloadInvalidOut gl_FragData[3]
+#endif
 
 const int ENTITY_NAME_TAG = 11001;
-
-float getPuddleMask(vec3 absWorldPos, vec3 worldGeoNormal, vec2 lightmapUV, vec4 albedo) {
-   return 0.0;
-}
+const int ENTITY_SHADOW = 11002;
 
 vec3 normalizeWorldBorderTint(vec3 tint) {
    float tintMax = max(max(tint.r, tint.g), tint.b);
@@ -153,13 +176,34 @@ float getNameplateBackgroundMask(vec4 sampledAlbedo, vec4 vertexColor) {
 }
 
 void main() {
+   #if REFLECTIONS > 0 && defined(YS_EXTENDED_MRT)
+      waterPayloadInvalidOut = vec4(0.0);
+   #endif
+   #if defined(YS_SHADOW_MAP_ACTIVE) && defined(IS_GBUFFERS_ENTITIES)
+      vec3 entityShadowSamplePos = getEntityShadowSamplePosition(texture, texUV, worldPos);
+      ShadowPixelContext entityShadowContext = getShadowPixelContext(worldPos, entityShadowSamplePos);
+   #elif defined(YS_WORLD_PARTICLE_SHADOWS)
+      vec3 particleShadowSamplePos = getParticleShadowSamplePosition(texture, texUV, worldPos);
+      ShadowPixelContext particleShadowContext = getShadowPixelContext(worldPos, particleShadowSamplePos);
+   #endif
    vec2 sampleUV = texUV;
    vec4 albedo = texture2D(texture, sampleUV);
    vec3 particleSampleColor = albedo.rgb;
 
+   if (entityId == ENTITY_SHADOW) {
+      // Exact fallback for Iris versions that expose the vanilla projected
+      // shadow as a custom entity, regardless of its selected gbuffer route.
+      discard;
+   }
+
    if (albedo.a < 0.1) {
       discard;
    }
+   #ifdef YS_PARTICLE_OPACITY_ACTIVE
+      float particleOpacity = getParticleOpacity(renderStage, color.a);
+      if (particleOpacity <= 0.0) discard;
+      albedo.a *= particleOpacity;
+   #endif
 
    if (renderStage == MC_RENDER_STAGE_WORLD_BORDER) {
       vec3 worldBorderTint = pickWorldBorderTint(attrColor.rgb, color.rgb);
@@ -167,8 +211,19 @@ void main() {
       worldBorderColor = mix(worldBorderColor, worldBorderTint, 0.18);
 
       fragColor0 = vec4(worldBorderColor, albedo.a);
-      hotMaskOut = vec4(0.0, 0.0, 0.0, 1.0);
-      infoOut = vec4(0.0, 0.0, 0.0, 1.0);
+      #ifdef dhWaterOverlayOut
+          dhWaterOverlayOut = vec4(0.0, 0.0, 0.0, clamp(albedo.a, 0.0, 1.0));
+      #endif
+      #ifdef YS_END_BLOOM_FOREGROUND
+          endGeometryColor = vec4(worldBorderColor, albedo.a);
+      #endif
+      #ifdef YS_PER_BUFFER_BLEND
+         hotMaskOut = vec4(0.0, 0.0, 0.0, 1.0);
+         infoOut = vec4(0.0, 0.0, 0.0, 1.0);
+      #else
+         hotMaskOut = vec4(0.0);
+         infoOut = vec4(0.0);
+      #endif
       return;
    }
 
@@ -176,78 +231,82 @@ void main() {
    if (nameplateBackgroundMask > 0.5) {
       vec4 nameplateBackground = vec4(albedo.rgb * color.rgb, albedo.a * color.a);
       nameplateBackground.a *= 0.62;
+      nameplateBackground.rgb = getLateEntityCloudColor(nameplateBackground.rgb, worldPos);
 
       fragColor0 = nameplateBackground;
-      hotMaskOut = vec4(0.0, 0.0, 0.0, 1.0);
-      infoOut = vec4(0.0, 0.0, 0.0, 1.0);
+      #ifdef dhWaterOverlayOut
+          dhWaterOverlayOut = vec4(0.0, 0.0, 0.0, clamp(nameplateBackground.a, 0.0, 1.0));
+      #endif
+      #ifdef YS_END_BLOOM_FOREGROUND
+          endGeometryColor = nameplateBackground;
+      #endif
+      #ifdef YS_PER_BUFFER_BLEND
+         hotMaskOut = vec4(0.0, 0.0, 0.0, 1.0);
+         infoOut = vec4(0.0, 0.0, 0.0, 1.0);
+      #else
+         hotMaskOut = vec4(0.0);
+         infoOut = vec4(0.0);
+      #endif
       return;
    }
 
-   vec2 runtimeLightUV = clamp(lightUV, 0.0, 1.0);
-
-   vec4 ambient = texture2D(lightmap, vec2(AMBIENT_UV.s, runtimeLightUV.t));
-
-   #ifdef GLOWING_ORES
-      ambient.rgb = mix(
-         ambient.rgb,
-         vec3(1.0, 0.9, 0.9),
-         isOre * 0.3333 * squaredLength(rescale(albedo.rgb, vec3(0.59), vec3(1.0)))
-      );
+   // Entity and hand draws may carry authored opacity (notably see-through text,
+   // translucent items and invisibility). Keep texture cutout above independent.
+   #if defined(IS_GBUFFERS_ENTITIES) || defined(IS_GBUFFERS_HAND)
+      float entityOpacity = clamp(color.a, 0.0, 1.0);
+      if (entityOpacity <= 0.0) discard;
+      albedo.a *= entityOpacity;
    #endif
 
+   vec2 runtimeLightUV = clamp(lightUV, 0.0, 1.0);
+
+   vec4 ambient = vec4(0.0);
+   #ifndef OVERWORLD
+   ambient = texture2D(lightmap, vec2(AMBIENT_UV.s, runtimeLightUV.t));
+   #endif
+
+   vec3 sourceColor = albedo.rgb;
    albedo.rgb *= color.rgb;
 
    vec3 playerPos = worldPos;
-   float playerDist = length(playerPos);
-   vec3 viewPos = world2screen(playerPos);
+   vec3 viewPos = playerToView(playerPos);
    #ifdef HAND_DYNAMIC_LIGHTING
-      float heldLightDistDenom = pow2(playerDist + 1.5);
+      float heldLightDistDenom = pow2(getHeldLightDistance(playerPos) + 1.5);
    #endif
-   float dayBright = max(sin(timeAngle * 6.28318530718), 0.0);
-
-   #ifdef ENABLE_SHADOWS
-      float sunStrength = max(0.75 * isLava, getSunStrength() * dayBright);
-      sunStrength *= 0.50;
-      float shadowFactor = 0.35;
-
-      const float SHADOW_MAX_BLACKNESS = 0.6;
-      vec3 shadowColor = vec3(1.0);
-
-      ambient.rgb *= shadowColor * (1.0 - shadowFactor * SHADOW_MAX_BLACKNESS);
-
-      float blueness = shadowFactor * SHADOW_BLUENESS;
-      ambient.g *= 1.0 + 0.3333 * blueness;
-      ambient.b *= 1.0 + blueness;
-
-      float sunBrightness = max(0.0, SUN_BRIGHTNESS - 0.5 * pow3(luma(albedo.rgb)));
-      ambient.rgb += (sunBrightness * sunStrength) * sunColor;
+   float dayBright = smoothstep(-0.06, 0.10, dot(sunVec, upVec));
+   float surfaceShadowVisibility = 1.0;
+   #if defined(YS_SHADOW_MAP_ACTIVE) && defined(IS_GBUFFERS_ENTITIES)
+      if (entityId != ENTITY_NAME_TAG) {
+         float sampledSunStrength;
+         getSunLighting(dayBright, entityShadowContext,
+                        sampledSunStrength, surfaceShadowVisibility);
+      }
+   #elif defined(YS_WORLD_PARTICLE_SHADOWS)
+      // Shadow only the surface sky/direct term. Block light, emissive source
+      // metadata, authored alpha and the later fog/composition stay separate.
+      surfaceShadowVisibility = getParticleShadowVisibility(
+         renderStage, dayBright, runtimeLightUV, worldPos, particleShadowContext);
    #endif
 
-   const int bands = 16;
-   float bandSize = 1.0 / float(bands);
-   float bandBase = floor(fogMix * bands) * bandSize;
-   float posInBand = fract(fogMix * bands);
-   float dither = bayer4(gl_FragCoord.xy / 2.0);
-   float ditheredFog = bandBase + (posInBand > dither ? bandSize : 0.0);
+   float dither = 0.5;
+   float ditheredFog = clamp(fogMix, 0.0, 1.0);
 
-   vec3 viewRay = viewPos / max(playerDist, 0.0001);
+   vec3 viewRay = viewPos / max(length(viewPos), 0.0001);
    float VoU = clamp(dot(viewRay, upVec), 0.0, 1.0);
    float VoL = clamp(dot(viewRay, sunVec), 0.0, 1.0);
-   float rainAmtFog = max(rainStrength, rainFactor);
-   float lowSun = 1.0 - dayBright;
-   float sunDirDamp = rainAmtFog * mix(0.42, 0.82, lowSun);
-   float VoLfog = mix(VoL, VoL * 0.22, sunDirDamp);
+   float rainAmtFog = getRainAtmosphereAmount(rainStrength, rainFactor);
 
-   vec3 finalFogColor;
+   vec3 finalFogColor = fogColor;
    if (isEyeInWater != 0) {
       finalFogColor = getSubmergedFogColor(isEyeInWater, fogColor);
    }
    #if defined OVERWORLD
       else {
-         finalFogColor = getSky(VoU, VoLfog, dither);
-         vec3 rainSkyOvercast = mix(skyColor, fogColor, 0.45);
-         rainSkyOvercast = mix(rainSkyOvercast, vec3(luma(rainSkyOvercast)), 0.35);
-         finalFogColor = mix(finalFogColor, rainSkyOvercast, rainAmtFog * 0.58);
+         finalFogColor = getSky(VoU, VoL, dither);
+      }
+   #elif defined THE_NETHER
+      if (isEyeInWater == 0) {
+         finalFogColor = getNetherAirFogColor(fogColor);
       }
    #else
       if (isEyeInWater == 0) {
@@ -260,46 +319,117 @@ void main() {
    float skyLight = runtimeLightUV.t;
    blockLight = max(blockLight, mix(TORCH_UV_SCALE.x, TORCH_UV_SCALE.y, clamp(lmcoord.x, 0.0, 1.0)));
    blockLight = max(blockLight, clamp(lightUV.s, 0.0, 1.0));
-
-   vec3 normalM = normal;
-   vec3 shadowMult = vec3(1.0);
-   vec3 worldGeoNormal = mat3(gbufferModelViewInverse) * normal;
-   float puddleMask = 0.0;
-   #if defined OVERWORLD && ENABLE_PUDDLES > 0
-      vec3 absWorldPos = worldPos + cameraPosition;
-      puddleMask = getPuddleMask(absWorldPos, worldGeoNormal, lmCoordM, albedo);
+   #ifdef IS_GBUFFERS_ENTITIES
+      // Cap fullbright entity/XP-orb block light so s^6 torch response does not
+      // clip yellow-green XP orbs and bright mobs to flat white.
+      blockLight = min(blockLight, 0.90);
    #endif
 
+   vec3 normalM = normal;
+   #if defined(IS_GBUFFERS_ENTITIES) || defined(IS_GBUFFERS_HAND)
+      normalM *= inversesqrt(max(dot(normalM, normalM), 1e-20));
+      normalM = gl_FrontFacing ? normalM : -normalM;
+   #endif
+   vec3 shadowMult = vec3(1.0);
+   vec3 worldGeoNormal = mat3(gbufferModelViewInverse) * normalM;
+   vec3 absoluteWorldPos = worldPos + cameraPosition;
+   const float puddleMask = 0.0;
+
    vec3 albedoUnlit = albedo.rgb;
-   doLighting(albedo, shadowMult, normalM, worldGeoNormal, lmCoordM);
+   #ifdef OVERWORLD
+      // Billboard particles use their real lightmap for sky access; entities
+      // retain their geometric normal. The environment is applied exactly once.
+      ambient.rgb = getSurfaceSkyLighting(normalM, worldGeoNormal,
+         playerPos, lmCoordM, surfaceShadowVisibility, 0.0, 0.0);
+   #else
+      doLighting(albedo, shadowMult, normalM, worldGeoNormal, lmCoordM);
+   #endif
 
    albedo.a = entityId == 11000 ? 0.15 : albedo.a;
 
    float ambientOcclusion = 1.0;
    torchStrength = getTorchStrength(blockLight);
-   vec3 torchContrib = getTorchColor(ambient.rgb);
+   vec3 torchContrib = getTorchColor(ambient.rgb, lmCoordM.y, worldGeoNormal);
 
+   #ifdef THE_NETHER
+      ambient.rgb = getNetherCavernAmbient(ambient.rgb, runtimeLightUV.x, 1.0, isEyeInWater);
+      ambient.rgb = max(ambient.rgb, vec3(0.72, 0.66, 0.62) * clamp(nightVision, 0.0, 1.0));
+   #endif
+   #ifdef THE_END
+      ambient.rgb = getEndAmbient(ambient.rgb);
+   #endif
    albedo.rgb *= ambient.rgb;
-   float envFit = mix(0.70, 0.90, skyLight);
-   albedo.rgb *= envFit;
 
-   albedo.rgb += albedoUnlit * torchContrib * 1.35;
+   albedo.rgb += albedoUnlit * torchContrib;
    albedo.rgb *= ambientOcclusion;
+   #ifdef OVERWORLD
+      albedo.rgb *= pow2(1.0 - darknessLightFactor);
+   #endif
+   float emissiveMaterialId = 0.0;
+   vec3 emissiveMaterialEffects = vec3(0.0);
+   #ifdef IS_GBUFFERS_ENTITIES
+      if (entityId == ENTITY_FLAME) {
+         emissiveMaterialId = MATERIAL_HOT_WARM_STRONG;
+         emissiveMaterialEffects = getMaterialEffectData(emissiveMaterialId);
+      }
+   #endif
+   vec4 emissiveSurface = vec4(0.0);
+   if (emissiveMaterialId > 0.5) {
+      vec3 emissiveColor = getEmissiveSourceColor(emissiveMaterialId, sourceColor, albedoUnlit);
+      emissiveSurface = getEmissiveSurfaceResponse(emissiveMaterialId, emissiveColor,
+         albedo.a, emissiveMaterialEffects);
+      albedo.rgb = getMaterialSourceRadiance(albedo.rgb, emissiveColor, emissiveSurface, emissiveMaterialId);
+   }
 
-   float sceneLum = luma(albedo.rgb);
-   float brightFactor = smoothstep(0.12, 0.65, sceneLum);
-   float hitTint = clamp(entityColor.a * mix(0.30, 1.00, brightFactor), 0.0, 1.0);
-   vec3 hurtColor = mix(albedo.rgb, entityColor.rgb, 0.75);
-   albedo.rgb = mix(albedo.rgb, hurtColor, hitTint);
+   #if ENABLE_WATER_CAUSTICS > 0 && defined(OVERWORLD) && (defined(IS_GBUFFERS_ENTITIES) || defined(IS_GBUFFERS_TEXTURED))
+      if (isEyeInWater <= 1) {
+         vec3 worldLightDirection = mat3(gbufferModelViewInverse) * sunVec;
+         vec3 causticColor = addUnderwaterSurfaceCaustics(
+            albedo.rgb,
+            albedoUnlit,
+            absoluteWorldPos,
+            worldGeoNormal,
+            worldLightDirection,
+            lightColor,
+            fogColor,
+            lmCoordM.y,
+            dayBright,
+            rainStrength,
+            albedo.a,
+            frameTimeCounter,
+            surfaceShadowVisibility,
+            WATER_CAUSTICS_STRENGTH
+         );
+         float causticReceiver = 1.0
+            - clamp(emissiveMaterialEffects.y, 0.0, 1.0) * 0.92;
+         albedo.rgb = mix(albedo.rgb, causticColor, causticReceiver);
+      }
+   #endif
+
+   #ifdef IS_GBUFFERS_ENTITIES
+      // Flame sprites are separate geometry; mob hurt/creeper flash belongs to its skin.
+      if (entityId != ENTITY_FLAME) {
+         albedo.rgb = mix(albedo.rgb, entityColor.rgb, entityColor.a);
+      }
+   #endif
 
    float fogMixFinal = clamp(ditheredFog, 0.0, 1.0);
-   float rainFogBoost = rainAmtFog * smoothstep(0.22, 0.76, fogMixFinal) * 0.36;
-   fogMixFinal = clamp(fogMixFinal + rainFogBoost, 0.0, 1.0);
-   float rainReliefKill = rainAmtFog * smoothstep(0.26, 0.84, fogMixFinal);
-   albedo.rgb = mix(albedo.rgb, vec3(luma(albedo.rgb)), rainReliefKill * 0.84);
+   fogMixFinal = applyRainFogDensity(fogMixFinal, rainAmtFog, 0.22, 0.76, 0.36);
+   fogMixFinal = getStyledFogAmount(fogMixFinal, gl_FragCoord.xy);
+   albedo.rgb = applyRainFogDesaturation(albedo.rgb, rainAmtFog, fogMixFinal, 0.26, 0.84, 1.0);
    albedo.rgb = mix(albedo.rgb, finalFogColor, fogMixFinal);
+   albedo.rgb = applyBlindnessFog(albedo.rgb, length(viewPos));
 
-   if (rainAmtFog > 0.02) {
+   bool isParticleStage = false;
+   #if (defined(IS_GBUFFERS_TEXTURED) || defined(IS_GBUFFERS_TEXTURED_LIT)) && !defined(IS_GBUFFERS_ENTITIES) && !defined(IS_GBUFFERS_HAND)
+      #if defined(YS_LOADER_HAS_RENDER_STAGE_PARTICLES) || defined(IS_IRIS) || !defined(MC_VERSION) || MC_VERSION >= 11904
+         isParticleStage = renderStage == MC_RENDER_STAGE_PARTICLES;
+      #else
+         isParticleStage = true;
+      #endif
+   #endif
+
+   if (rainAmtFog > 0.02 && isParticleStage) {
       float lumP = luma(albedo.rgb);
       float waterLike = getWaterSplashLikeParticleMask(particleSampleColor, albedo.a);
       float physicsRainLike = getPhysicsRainLikeParticleMask(particleSampleColor, albedo.a);
@@ -307,17 +437,23 @@ void main() {
       if (rainLike > 0.01) {
          float blockL = clamp(blockLight * 1.25, 0.0, 1.0);
          #ifdef HAND_DYNAMIC_LIGHTING
-            int heldLight = max(heldBlockLightValue, heldBlockLightValue2);
+            int heldLight = int(getHeldLightLevel(heldBlockLightValue, heldBlockLightValue2));
             if (heldLight > 0) {
                float heldMaskWorld = min(1.0, float(heldLight) / heldLightDistDenom);
                vec2 heldScreenUV = gl_FragCoord.xy / vec2(viewWidth, viewHeight);
-               vec4 heldClipPos = vec4(heldScreenUV * 2.0 - 1.0, gl_FragCoord.z * 2.0 - 1.0, 1.0);
+               vec4 heldClipPos = vec4((heldScreenUV) * 2.0 - 1.0, gl_FragCoord.z * 2.0 - 1.0, 1.0);
                vec4 heldViewPos = gbufferProjectionInverse * heldClipPos;
                float heldDistView = length(heldViewPos.xyz / max(heldViewPos.w, 0.0001));
+               #ifdef IS_IRIS
+                  if (!firstPersonCamera) {
+                     vec3 heldPlayerPos = viewToPlayer(heldViewPos.xyz / max(heldViewPos.w, 0.0001));
+                     heldDistView = getHeldLightDistance(heldPlayerPos);
+                  }
+               #endif
                float heldMaskView = min(1.0, float(heldLight) / pow2(heldDistView + 1.5));
 
                float heldMask = max(heldMaskWorld, heldMaskView);
-               float heldFloor = (float(heldLight) / 15.0) * 0.22;
+               float heldFloor = getHeldLightRainFloor(float(heldLight));
                blockL = max(blockL, max(heldMask * 2.4, heldFloor));
             }
          #endif
@@ -325,7 +461,7 @@ void main() {
          float shade = smoothstep(0.06, 0.88, lightInfluence);
          shade = shade * shade * (3.0 - 2.0 * shade);
          vec3 splashColor = getRainSplashParticleColor(shade);
-         albedo.rgb = mix(albedo.rgb, splashColor, rainLike);
+         albedo.rgb = mix(albedo.rgb, mix(splashColor, finalFogColor, fogMixFinal), rainLike);
 
          if (waterLike > 0.01) {
             float splashCoverage = getVanillaRainSplashCoverage(shade);
@@ -343,57 +479,51 @@ void main() {
 
    float hotMaskHaze = 0.0;
    float hotMaskGlow = 0.0;
-   float torchEnergy = luma(albedoUnlit * torchContrib);
-   float lightAreaMask = clamp(max(blockLight * 1.15, torchEnergy * 10.0), 0.0, 1.0);
-   #ifdef HAND_DYNAMIC_LIGHTING
-      float heldMask = 0.0;
-      if (heldBlockLightValue > 0) {
-         heldMask = min(1.0, float(heldBlockLightValue) / heldLightDistDenom);
-      }
-      lightAreaMask = max(lightAreaMask, heldMask * 1.55);
+   vec2 surfaceEffects = emissiveSurface.xy;
+   hotMaskHaze = surfaceEffects.x;
+   hotMaskGlow = surfaceEffects.y;
+
+   // New particle implementations (including 1.21.5 fireflies) may not use
+   // an RGB convention. Fullbright is identified by its render stage and
+   // packed block-light coordinate instead.
+   float particleEmission = getFullbrightParticleEmission(
+      renderStage, lmcoord, albedoUnlit);
+   #if defined(IS_GBUFFERS_TEXTURED) || defined(IS_GBUFFERS_TEXTURED_LIT)
+      float particleAlpha = clamp(albedo.a, 0.0, 1.0);
+      hotMaskHaze *= particleAlpha;
+      hotMaskGlow = max(hotMaskGlow * particleAlpha, particleEmission * particleAlpha);
+   #else
+      hotMaskGlow = max(hotMaskGlow, particleEmission * step(0.1, albedo.a));
    #endif
-   if (max(hotSourceMask, hotGlowSourceMask) > 0.0) {
-      float hotLum = luma(albedo.rgb);
-      float hotWarm = albedo.r / max(albedo.g * 0.70 + albedo.b * 0.30, 0.001);
-      float hotSat = length(albedo.rgb - vec3(hotLum));
-      float hotColorMask =
-         smoothstep(1.08, 2.45, hotWarm) *
-         smoothstep(0.04, 0.95, hotLum) *
-         smoothstep(0.03, 0.42, hotSat);
-      float hotTorchMask =
-         smoothstep(1.30, 2.80, hotWarm) *
-         smoothstep(0.16, 0.80, albedo.r - albedo.g) *
-         smoothstep(0.06, 0.65, albedo.g - albedo.b) *
-         smoothstep(0.14, 1.05, hotLum) *
-         smoothstep(0.07, 0.45, hotSat);
-      float hotLanternMask =
-         smoothstep(0.18, 1.05, hotLum) *
-         smoothstep(1.02, 2.20, hotWarm) *
-         smoothstep(0.02, 0.30, hotSat);
-      float strongHotSource = smoothstep(0.85, 0.95, hotSourceMask);
-      float hotFloor = strongHotSource * 0.28;
-      float torchLikeSource = smoothstep(0.45, 0.62, hotSourceMask) * (1.0 - smoothstep(0.62, 0.82, hotSourceMask));
-      float lanternLikeSource = smoothstep(0.78, 0.88, hotSourceMask);
-      float refinedHotMask = max(hotColorMask, hotFloor);
-      refinedHotMask = mix(refinedHotMask, hotTorchMask, torchLikeSource);
-      refinedHotMask = mix(refinedHotMask, max(hotLanternMask, hotFloor * 0.75), lanternLikeSource);
-      float alphaGate = step(0.1, albedo.a);
-      hotMaskHaze = hotSourceMask * refinedHotMask * alphaGate;
-      hotMaskGlow = hotGlowSourceMask * max(refinedHotMask, hotLanternMask) * alphaGate;
-   }
 
    float foregroundMarker = 0.0;
-   #ifdef IS_GBUFFERS_ENTITIES
-      foregroundMarker = step(0.1, albedo.a);
+   if (isParticleStage) hotMaskGlow *= 1.0 - fogMixFinal;
+   #if defined(IS_GBUFFERS_ENTITIES) || defined(IS_GBUFFERS_TEXTURED) || defined(IS_GBUFFERS_TEXTURED_LIT)
+      foregroundMarker = 1.0;
    #endif
    float handMarker = 0.0;
    #ifdef IS_GBUFFERS_HAND
-      handMarker = step(0.1, albedo.a);
+      handMarker = 1.0;
    #endif
    float effectMaskData = encodeEffectMetadata(puddleMask, foregroundMarker, handMarker);
 
-   /* DRAWBUFFERS:027 */
+   albedo.rgb = getLateEntityCloudColor(albedo.rgb, worldPos);
    fragColor0 = albedo;
-   hotMaskOut = vec4(hotMaskHaze, hotMaskGlow, lightAreaMask, effectMaskData);
-   infoOut = vec4(0.0);
+   #ifdef dhWaterOverlayOut
+       dhWaterOverlayOut = vec4(0.0, 0.0, 0.0, clamp(albedo.a, 0.0, 1.0));
+   #endif
+   #ifdef YS_END_BLOOM_FOREGROUND
+       endGeometryColor = albedo;
+   #endif
+   #ifdef YS_PER_BUFFER_BLEND
+      hotMaskOut = vec4(hotMaskHaze, hotMaskGlow, 0.0, effectMaskData);
+      infoOut = vec4(0.0);
+   #else
+      // Without per-buffer blend, SRC_ALPHA blending multiplies colortex2.a by
+      // itself (0.82^2 = 0.6724 < 0.75 -> spoofed puddle!). Keep alpha 0 or 1,
+      // and wipe colortex7 with alpha 1.0 only for the hand so blended particles
+      // do not punch holes in water reflections while opaque entities overwrite.
+      hotMaskOut = vec4(hotMaskHaze, hotMaskGlow, 0.0, handMarker > 0.5 ? 1.0 : 0.0);
+      infoOut = vec4(0.0, 0.0, 0.0, handMarker > 0.5 ? 1.0 : 0.0);
+   #endif
 }

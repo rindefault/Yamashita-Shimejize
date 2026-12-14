@@ -15,10 +15,6 @@ varying vec3 upVec;
 varying vec3 sunVec;
 varying vec2 texUV;
 
-#ifndef MC_RENDER_STAGE_MOON
-#define MC_RENDER_STAGE_MOON 1
-#endif
-
 void main() {
    vec3 position = (gl_ModelViewMatrix * gl_Vertex).xyz;
    position = (gbufferModelViewInverse * vec4(position, 1.0)).xyz;
@@ -30,22 +26,22 @@ void main() {
    float ang = fract(timeAngle - 0.25);
    ang = (ang + (cos(ang * 3.14159265358979) * -0.5 + 0.5 - ang) / 3.0) * 6.28318530717959;
 
-   sunVec = normalize((gbufferModelView * vec4(vec3(-sin(ang), cos(ang) * sunRotationData) * 2000.0, 1.0)).xyz);
+   sunVec = normalize(mat3(gbufferModelView) * vec3(-sin(ang), cos(ang) * sunRotationData));
    upVec = normalize(gbufferModelView[1].xyz);
 
    glColor = gl_Color;
 
    alpha = 1.0;
 
-   #if MC_VERSION >= 11605
+   #ifdef MC_RENDER_STAGE_STARS
       if (renderStage == MC_RENDER_STAGE_STARS) {
          alpha = 0.0;
       }
-      #else
-      if (gl_Color.r == gl_Color.g && gl_Color.g == gl_Color.b && gl_Color.r > 0.0) {
+   #else
+      if (gl_Color.r == gl_Color.g && gl_Color.g == gl_Color.b && gl_Color.r > 0.0 && gl_Color.r < 0.51) {
          alpha = 0.0;
       }
-	#endif
+   #endif
 
    // Keep legacy sunset-gradient suppression disabled in core migration path.
    // On some Iris versions/stages this condition can match sun/moon passes and

@@ -1,6 +1,5 @@
 #version 120
 
-#define NETHER
-#define IS_GBUFFERS_BEACONBEAM
+#define THE_NETHER
 
 #include "/program/gbuffers_beaconbeam_legacy.vsh"

@@ -1,6 +1,5 @@
 #version 120
 
-#define END
-#define IS_GBUFFERS_BEACONBEAM
+#define THE_END
 
 #include "/program/gbuffers_beaconbeam_legacy.vsh"

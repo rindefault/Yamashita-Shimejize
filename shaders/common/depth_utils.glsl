@@ -7,11 +7,7 @@ float linearizeDepthValue(float depth, float nearPlane, float farPlane) {
 }
 
 float sampleDepthTextureValue(sampler2D depthTexture, vec2 uv) {
-#if __VERSION__ < 130
 	return texture2D(depthTexture, uv).r;
-#else
-	return texture(depthTexture, uv).r;
-#endif
 }
 
 float getDepthHandMask(sampler2D depthTexture, vec2 uv) {

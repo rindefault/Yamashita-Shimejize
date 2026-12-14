@@ -1,54 +1,113 @@
+#ifndef YS_TRANSFORMATIONS_FSH
+#define YS_TRANSFORMATIONS_FSH
+
 uniform ivec2 atlasSize;
 
-vec2 screen2uv(vec3 screen) {
-   return (0.5*nvec3(gbufferProjection * vec4(screen, 1.0)) + 0.5).st;
+vec2 projectViewToUv(vec3 screen) {
+   return ((0.5*perspectiveDivide(gbufferProjection * vec4(screen, 1.0)) + 0.5).st);
 }
 
-vec3 screen2space(vec2 coord, float depth) {
-	vec4 pos = gbufferProjectionInverse * (vec4(coord, depth, 1.0) * 2.0 - 1.0);
-	return pos.xyz/pos.w;
+vec2 computeTexelOffsetFromDerivatives(vec2 uv, vec4 texelSize,
+                                      vec2 derivativeDx, vec2 derivativeDy) {
+   // This is an offset in the UV derivative basis, paired with snapToTexel,
+   // not a standalone perspective-projected screen displacement. On a triangle
+   // the position/lightmap/colour varyings are affine in UV, so applying their
+   // SAME derivative basis reconstructs the atlas centre even in perspective.
+   // Condition the inverse in actual texels. A fixed epsilon in normalized
+   // atlas UV disabled snapping on close blocks and large atlases, precisely
+   // where the individual texels are most visible.
+   vec2 texelPosition = uv * texelSize.zw;
+   vec2 texelDelta = floor(texelPosition) + 0.5 - texelPosition;
+   // A large atlas origin must not enter the derivative subtraction. Terrain
+   // supplies UV-minus-quad-mid interpolated from the vertex stage: subtracting
+   // the midpoint here would be too late to recover interpolation precision.
+   // The actual sample/floor coordinate above remains the original atlas UV.
+   vec2 texelDx = derivativeDx * texelSize.zw;
+   vec2 texelDy = derivativeDy * texelSize.zw;
+   float determinant = texelDx.x * texelDy.y - texelDy.x * texelDx.y;
+   float axisProduct = dot(texelDx, texelDx) * dot(texelDy, texelDy);
+   if (axisProduct < 1e-30 || determinant * determinant <= axisProduct * 1e-8) {
+      return vec2(0.0);
+   }
+   vec2 screenOffset = vec2(
+      texelDelta.x * texelDy.y - texelDelta.y * texelDy.x,
+      texelDelta.y * texelDx.x - texelDelta.x * texelDx.y) / determinant;
+   // Once an atlas texel is smaller than a screen pixel it must integrate
+   // rather than switch between distant samples as the camera moves.
+   float footprint = max(length(texelDx), length(texelDy));
+   return screenOffset * (1.0 - smoothstep(0.75, 1.50, footprint));
 }
 
-float cdist(vec2 coord) {
-	return clamp(1.0 - max(abs(coord.s-0.5),abs(coord.t-0.5))*2.0, 0.0, 1.0);
+#ifndef YS_COMPUTE_SHADER
+vec2 computeTexelOffset(vec2 uv, vec4 texelSize, vec2 derivativeUV) {
+   vec2 derivativeDx = dFdx(derivativeUV);
+   vec2 derivativeDy = dFdy(derivativeUV);
+   return computeTexelOffsetFromDerivatives(uv, texelSize, derivativeDx, derivativeDy);
 }
 
-vec2 ComputeTexelOffset(vec2 uv, vec4 texelSize) {
-   // 1. Calculate how much the texture UV coords need to shift to be at the center of the nearest texel.
-   vec2 uvCenter = (floor(uv * texelSize.zw) + 0.5) * texelSize.xy;
-   vec2 dUV = uvCenter - uv;
-
-   // 2. Calculate how much the texture coords vary over fragment space.
-   //     This essentially defines a 2x2 matrix that gets texture space (UV) deltas from fragment space (ST) deltas.
-   vec2 dUVdS = dFdx(uv);
-   vec2 dUVdT = dFdy(uv);
-
-   if (abs(dUVdS) + abs(dUVdT) == vec2(0.0)) return vec2(0.0);
-
-   // 3. Invert the texture delta from fragment delta matrix. Where the magic happens.
-   mat2x2 dSTdUV = mat2x2(dUVdT[1], -dUVdT[0], -dUVdS[1], dUVdS[0]) * (1.0 / (dUVdS[0] * dUVdT[1] - dUVdT[0] * dUVdS[1]));
-
-   // 4. Convert the texture delta to fragment delta.
-   vec2 dST = dUV * dSTdUV;
-   return dST;
+vec2 computeTexelOffset(vec2 uv, vec4 texelSize) {
+   return computeTexelOffset(uv, texelSize, uv);
 }
 
-vec2 ComputeTexelOffset(sampler2D tex, vec2 uv) {
-#if __VERSION__ < 130
-   vec2 texSize = vec2(max(atlasSize, ivec2(1)));
+vec2 computeTexelOffset(sampler2D tex, vec2 uv, vec2 derivativeUV, float densityScale) {
+#ifndef YS_GLSL_MODERN
+   vec2 texSize = vec2(
+      max(float(atlasSize.x), 1.0),
+      max(float(atlasSize.y), 1.0));
    if (texSize.x <= 1.0 || texSize.y <= 1.0) return vec2(0.0);
+   texSize *= max(densityScale, 0.0625);
    vec4 texelSize = vec4(1.0 / texSize.xy, texSize.xy);
-   return ComputeTexelOffset(uv, texelSize);
+   return computeTexelOffset(uv, texelSize, derivativeUV);
 #else
-   vec2 texSize = vec2(ivec2(textureSize(tex, 0)));
+   vec2 texSize = vec2(ivec2(textureSize(tex, 0))) * max(densityScale, 0.0625);
    vec4 texelSize = vec4(1.0 / texSize.xy, texSize.xy);
 
-   return ComputeTexelOffset(uv, texelSize);
+   return computeTexelOffset(uv, texelSize, derivativeUV);
 #endif
 }
 
-vec4 TexelSnap(vec4 value, vec2 texelOffset) {
-   if (texelOffset == vec2(0.0)) return value;
+vec2 computeTexelOffset(sampler2D tex, vec2 uv, float densityScale) {
+   return computeTexelOffset(tex, uv, uv, densityScale);
+}
+
+vec2 computeTexelOffset(sampler2D tex, vec2 uv, vec2 derivativeUV) {
+   return computeTexelOffset(tex, uv, derivativeUV, 1.0);
+}
+
+vec2 computeTexelOffset(sampler2D tex, vec2 uv) {
+   return computeTexelOffset(tex, uv, 1.0);
+}
+#endif
+
+// Terrain captures the quad derivatives before alpha rejection. These overloads
+// only reconstruct values; they are safe after discard and retain the original
+// multiply/add/clamp order, including the legacy one-unit offset bound.
+vec4 snapToTexel(vec4 value, vec2 texelOffset, vec4 dx, vec4 dy) {
+   vec4 valueOffset = dx * texelOffset.x + dy * texelOffset.y;
+   valueOffset = clamp(valueOffset, -1.0, 1.0);
+   return value + valueOffset;
+}
+
+vec3 snapToTexel(vec3 value, vec2 texelOffset, vec3 dx, vec3 dy) {
+   vec3 valueOffset = dx * texelOffset.x + dy * texelOffset.y;
+   valueOffset = clamp(valueOffset, -1.0, 1.0);
+   return value + valueOffset;
+}
+
+vec2 snapToTexel(vec2 value, vec2 texelOffset, vec2 dx, vec2 dy) {
+   vec2 valueOffset = dx * texelOffset.x + dy * texelOffset.y;
+   valueOffset = clamp(valueOffset, -1.0, 1.0);
+   return value + valueOffset;
+}
+
+float snapToTexel(float value, vec2 texelOffset, float dx, float dy) {
+   float valueOffset = dx * texelOffset.x + dy * texelOffset.y;
+   valueOffset = clamp(valueOffset, -1.0, 1.0);
+   return value + valueOffset;
+}
+
+#ifndef YS_COMPUTE_SHADER
+vec4 snapToTexel(vec4 value, vec2 texelOffset) {
    vec4 dx = dFdx(value);
    vec4 dy = dFdy(value);
 
@@ -58,8 +117,7 @@ vec4 TexelSnap(vec4 value, vec2 texelOffset) {
    return value + valueOffset;
 }
 
-vec3 TexelSnap(vec3 value, vec2 texelOffset) {
-   if (texelOffset == vec2(0.0)) return value;
+vec3 snapToTexel(vec3 value, vec2 texelOffset) {
    vec3 dx = dFdx(value);
    vec3 dy = dFdy(value);
 
@@ -69,8 +127,7 @@ vec3 TexelSnap(vec3 value, vec2 texelOffset) {
    return value + valueOffset;
 }
 
-vec2 TexelSnap(vec2 value, vec2 texelOffset) {
-   if (texelOffset == vec2(0.0)) return value;
+vec2 snapToTexel(vec2 value, vec2 texelOffset) {
    vec2 dx = dFdx(value);
    vec2 dy = dFdy(value);
 
@@ -80,8 +137,7 @@ vec2 TexelSnap(vec2 value, vec2 texelOffset) {
    return value + valueOffset;
 }
 
-float TexelSnap(float value, vec2 texelOffset) {
-   if (texelOffset == vec2(0.0)) return value;
+float snapToTexel(float value, vec2 texelOffset) {
    float dx = dFdx(value);
    float dy = dFdy(value);
 
@@ -90,24 +146,24 @@ float TexelSnap(float value, vec2 texelOffset) {
 
    return value + valueOffset;
 }
+#endif
 
-vec3 view2player(vec3 pos) {
+vec3 viewToPlayer(vec3 pos) {
    return mat3(gbufferModelViewInverse) * pos + gbufferModelViewInverse[3].xyz;
 }
 
-vec3 screen2view(vec3 pos) {
-   vec4 iProjDiag = vec4(gbufferProjectionInverse[0].x,
-                         gbufferProjectionInverse[1].y,
-                         gbufferProjectionInverse[2].zw);
-   vec3 p3 = pos * 2.0 - 1.0;
-   vec4 viewPos = iProjDiag * p3.xyzz + gbufferProjectionInverse[3];
-   return viewPos.xyz / viewPos.w;
+vec3 playerToView(vec3 pos) {
+   return mat3(gbufferModelView) * pos + gbufferModelView[3].xyz;
 }
 
-vec3 uv2screen(vec2 uv, float depth) {
-   return nvec3(gbufferProjectionInverse * vec4(2.0*vec3(uv, depth) - 1.0, 1.0));
+#include "/common/view_reconstruction.glsl"
+
+vec3 reconstructViewPosition(vec2 uv, float depth) {
+   return perspectiveDivide(gbufferProjectionInverse * vec4(2.0*vec3(uv, depth) - 1.0, 1.0));
 }
 
-vec3 world2screen(vec3 world) {
+vec3 rotateWorldToView(vec3 world) {
    return mat3(gbufferModelView) * world;
 }
+
+#endif

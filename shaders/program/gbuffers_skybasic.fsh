@@ -4,17 +4,13 @@
 
 uniform vec3 cameraPosition;
 
-uniform mat4 gbufferModelView;
 uniform mat4 gbufferModelViewInverse;
 uniform mat4 gbufferProjectionInverse;
 
-uniform sampler2D texture;
 uniform sampler2D noisetex;
 
 uniform int   worldDay;
 uniform int   worldTime;
-uniform int   bedrockLevel;
-uniform int   frameCounter;
 uniform float frameTimeCounter;
 
 uniform float viewWidth, viewHeight;
@@ -35,26 +31,27 @@ varying vec2  texUV;
 #undef time
 #include "/common/getSkyAndFogColors.fsh"
 #include "/common/getSubmergedFogColor.glsl"
-
-// Colors
-vec3 nightSkyColor = vec3(0.02, 0.007, 0.002);
-vec3 nightFogColor = vec3(0.005, 0.002, 0.002);
-
-vec3 rainSkyColor = vec3(0.5, 0.52, 0.55);
-vec3 rainFogColor = vec3(0.4, 0.43, 0.5);
-
-vec3 getRainOvercastTarget() {
-    vec3 overcastSky = mix(skyColor, fogColor, 0.45);
-    return mix(overcastSky, vec3(luma(overcastSky)), 0.35);
-}
+#include "/common/blindness_fog.glsl"
 
 void main() {
+    // Native stars are replaced by getStars below. Alpha-zero output alone
+    // depends on loader blend state; reject the hidden primitive before writes.
+    if (alpha <= 0.0) discard;
+
+    /* DRAWBUFFERS:0 */
+    #if !defined(IS_IRIS) && defined(MC_VERSION) && MC_VERSION < 11300
+      // Pre-1.13 glSkyList is a flat ceiling above the horizon. Output clean zero
+      // so gbuffers_skytextured draws sun/moon over black and deferred1 renders
+      // one seamless sky dome from zenith to horizon without a glSkyList seam.
+      gl_FragData[0] = vec4(0.0, 0.0, 0.0, 1.0);
+      return;
+    #endif
+
     float fog = 0.0; // aurora already has horizonFade; no gl_Fog in core profile
-    float dither = bayer4(gl_FragCoord.xy / 2.0);
     
     // Viewpos
 		vec2 screenUV = gl_FragCoord.xy / vec2(viewWidth, viewHeight);
-		vec4 clipPos = vec4(screenUV * 2.0 - 1.0, 1.0, 1.0);
+		vec4 clipPos = vec4((screenUV) * 2.0 - 1.0, 1.0, 1.0);
 		vec4 viewPos = gbufferProjectionInverse * clipPos;
 		viewPos /= viewPos.w;
 
@@ -65,15 +62,14 @@ void main() {
     vec4 finalColor = glColor;
 
     if (isEyeInWater != 0) {
-      finalColor.rgb = getSubmergedFogColor(isEyeInWater, fogColor);
+      finalColor.rgb = getSubmergedFogColor(isEyeInWater, fogColor) * (1.0 - getBlindnessDarknessStrength());
 
-		  /* DRAWBUFFERS:0 */
       gl_FragData[0] = vec4(finalColor.rgb, 1.0);
       return;
     }
 
     // Fog & sky colors
-    finalColor.rgb = getSky(VoU, VoL, dither);
+    finalColor.rgb = getSky(VoU, VoL, 0.5);
 
 		// Stars
 		finalColor.rgb += getStars(viewPos.xyz);
@@ -81,13 +77,11 @@ void main() {
     // Aurora
     #if ENABLE_AURORA > 0
 			
-			vec3 aurora = floor(getAurora(viewPos.xyz, dither) * 4.0 + dither) / 4.0;
+			vec3 aurora = getAurora(viewPos.xyz);
 			finalColor.rgb += aurora * (1.0 - fog);
 
     #endif
 
-    finalColor.rgb = mix(finalColor.rgb, getRainOvercastTarget(), rainStrength * 0.58);
-
-		/* DRAWBUFFERS:0 */
+    finalColor.rgb *= 1.0 - getBlindnessDarknessStrength();
     gl_FragData[0] = vec4(finalColor.rgb, alpha);
 }

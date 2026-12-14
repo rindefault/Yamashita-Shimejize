@@ -2,7 +2,7 @@
 #define YS_RAIN_PARTICLE_SPLASH_GLSL
 
 bool isLikelyParticleAtlas() {
-#if __VERSION__ < 130
+#ifndef YS_GLSL_MODERN
    #if defined(IS_GBUFFERS_TEXTURED) || defined(IS_GBUFFERS_TEXTURED_LIT)
       // GLSL 120 has no textureSize(), and the legacy textured path mixes
       // world border plus particle fallbacks through textured/textured_lit.

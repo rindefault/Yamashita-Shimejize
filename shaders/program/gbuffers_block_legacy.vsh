@@ -3,7 +3,6 @@
 
 #include "/shader.h"
 
-uniform vec3 cameraPosition;
 uniform float fogEnd;
 uniform float fogStart;
 uniform float far;
@@ -14,8 +13,6 @@ uniform int isEyeInWater;
 uniform int worldTime;
 uniform mat4 gbufferModelView;
 uniform mat4 gbufferModelViewInverse;
-uniform sampler2D lightmap;
-uniform vec2 lightmapSize;
 
 varying vec2 lmcoord;
 varying vec3 normal;
@@ -29,7 +26,7 @@ varying vec3 worldPos;
 varying vec4 color;
 varying vec4 portalProj0;
 
-#ifdef ENABLE_SHADOWS
+#ifdef YS_DIRECTIONAL_LIGHT_ACTIVE
 uniform vec3 shadowLightPosition;
 
 varying vec3 sunColor;
@@ -41,12 +38,12 @@ varying float diffuse;
 #include "/common/getWorldPosition.vsh"
 #include "/common/vertex_lighting.vsh"
 
-#ifdef ENABLE_SHADOWS
-float getBlockDiffuse(float skyLight) {
-   float directionalDiffuse = clamp(2.5 * dot(normalize(normal), normalize(shadowLightPosition)), -0.3333, 1.0);
+#ifdef YS_DIRECTIONAL_LIGHT_ACTIVE
+float getBlockDiffuse(float skyLight, vec3 viewNormal, float vertexFogMix) {
+   float directionalDiffuse = clamp(2.5 * dot(safeNormalize(viewNormal, vec3(0.0, 0.0, 1.0)), safeNormalize(sunVec, vec3(0.0, 1.0, 0.0))), -0.3333, 1.0);
 
    return (isEyeInWater == 0 ? 1.0 : 0.5)
-        * (1.0 - fogMix)
+        * (1.0 - vertexFogMix)
         * (1.0 - rainStrength)
         * rescale(skyLight, 0.3137, 0.6235)
         * directionalDiffuse;
@@ -56,25 +53,31 @@ float getBlockDiffuse(float skyLight) {
 #endif
 
 void main() {
-   gl_Position = ftransform();
-   portalProj0 = gl_Position * 0.5;
-   portalProj0.xy = vec2(portalProj0.x + portalProj0.w, portalProj0.y + portalProj0.w);
-   portalProj0.zw = gl_Position.zw;
+   vec4 clipPos = ftransform();
+   gl_Position = clipPos;
+   vec4 portalProj = clipPos * 0.5;
+   portalProj.xy = vec2(portalProj.x + portalProj.w, portalProj.y + portalProj.w);
+   portalProj.zw = clipPos.zw;
+   portalProj0 = portalProj;
 
-   lightUV = (gl_TextureMatrix[1] * gl_MultiTexCoord1).st;
-   lmcoord = getNormalizedLmcoord(lightUV);
+   vec2 vertexLightUV = (gl_TextureMatrix[1] * gl_MultiTexCoord1).st;
+   lightUV = vertexLightUV;
+   lmcoord = getNormalizedLmcoord(vertexLightUV);
    texUV = (gl_TextureMatrix[0] * gl_MultiTexCoord0).st;
-   normal = normalize(gl_NormalMatrix * gl_Normal);
+   vec3 viewNormal = safeNormalize(gl_NormalMatrix * gl_Normal, vec3(0.0, 0.0, 1.0));
+   normal = viewNormal;
    color = gl_Color;
 
    getSunAndUpVectors(timeAngle, sunVec, upVec);
    eastVec = normalize(gbufferModelView[0].xyz);
 
-   worldPos = getWorldPosition();
-   fogMix = getFogMix(worldPos);
+   vec3 vertexWorldPos = getWorldPosition();
+   worldPos = vertexWorldPos;
+   float vertexFogMix = getFogMix(vertexWorldPos);
+   fogMix = vertexFogMix;
 
-   #ifdef ENABLE_SHADOWS
-      diffuse = getBlockDiffuse(lightUV.t);
-      sunColor = getSunColor();
+   #ifdef YS_DIRECTIONAL_LIGHT_ACTIVE
+      diffuse = getBlockDiffuse(vertexLightUV.t, viewNormal, vertexFogMix);
+      sunColor = getSunColor(vertexLightUV.t);
    #endif
 }

@@ -4,22 +4,23 @@
 
 #define gbuffers_skybasic
 
-uniform int isEyeInWater;
+#include "/shader.h"
+
 uniform vec3 fogColor;
+uniform int isEyeInWater;
 
 varying vec4 color;
 
+#include "/common/getSubmergedFogColor.glsl"
+#include "/common/blindness_fog.glsl"
+
 void main() {
-   float fog = (isEyeInWater > 0)
-             ? 1.0 - exp(-gl_FogFragCoord * gl_Fog.density)
-             : clamp((gl_FogFragCoord - gl_Fog.start) * gl_Fog.scale, 0.0, 1.0);
-   float endVeil = smoothstep(gl_Fog.end * 0.18, gl_Fog.end * 0.80, gl_FogFragCoord);
-   fog = clamp(max(fog, endVeil * 0.82), 0.0, 1.0);
-
-   // Keep the End fog curve, but bias the baseline much darker than the
-   // Overworld-oriented post chain would normally leave it.
-   vec3 endFog = max(fogColor * vec3(0.30, 0.22, 0.40), vec3(0.010, 0.004, 0.015));
-   vec3 endSky = max(endFog * 0.10, vec3(0.003, 0.001, 0.005));
-
-   gl_FragData[0] = vec4(mix(endSky, endFog, fog), color.a);
+   /* DRAWBUFFERS:0 */
+   // The loader's horizon fan covers only part of the sky. Match its clear
+   // colour; the textured End sky owns the background tint and stars.
+   vec3 skyCol = (isEyeInWater != 0)
+      ? getSubmergedFogColor(isEyeInWater, fogColor)
+      : fogColor;
+   skyCol *= 1.0 - getBlindnessDarknessStrength();
+   gl_FragData[0] = vec4(skyCol, color.a);
 }

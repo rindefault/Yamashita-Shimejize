@@ -1,4 +1,5 @@
-#version 120
+#version 130
+#define YS_GLSL_MODERN
 
 #define THE_NETHER
 

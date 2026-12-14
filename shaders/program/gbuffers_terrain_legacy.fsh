@@ -1,6 +1,8 @@
 #define gbuffers_terrain_legacy
 
 #include "/shader.h"
+#define YS_CUSTOM_TEXTURES_GBUFFERS
+#include "/common/custom_textures.glsl"
 
 uniform vec3 cameraPosition;
 uniform sampler2D lightmap;
@@ -8,6 +10,7 @@ uniform sampler2D lightmap;
 uniform mat4 gbufferModelView;
 uniform mat4 gbufferModelViewInverse;
 uniform mat4 gbufferProjectionInverse;
+uniform mat4 gbufferProjection;
 
 uniform float rainStrength;
 uniform float rainFactor;
@@ -22,11 +25,9 @@ uniform int isEyeInWater;
 uniform sampler2D texture;
 uniform vec3 fogColor;
 uniform vec3 skyColor;
-uniform ivec2 eyeBrightness;
-uniform ivec2 eyeBrightnessSmooth;
-
-uniform float viewHeight;
-uniform float viewWidth;
+#if defined(OVERWORLD) && ENABLE_PUDDLES > 0 && REFLECTIONS == 0 && ENABLE_SPECULAR > 0
+uniform vec3 shadowLightPosition;
+#endif
 
 float torchStrength;
 
@@ -36,17 +37,19 @@ varying vec2 lmcoord;
 varying vec3 normal;
 varying float fogMix;
 varying float isLava;
+#if defined(THE_NETHER) && NETHER_LAVA_STABILIZATION > 0
+varying float lavaFrameAdjustment;
+#endif
 varying vec2 lightUV;
 varying vec2 texUV;
+varying vec2 surfaceLocalUV;
 varying vec3 worldPos;
 varying vec4 color;
 varying float foliageWindMask;
+varying float materialId;
 varying float hotSourceMask;
 varying float hotGlowSourceMask;
-
-#ifdef GLOWING_ORES
-varying float isOre;
-#endif
+varying float emissiveColorFamily;
 
 #ifdef HAND_DYNAMIC_LIGHTING
 uniform int heldBlockLightValue;
@@ -55,262 +58,415 @@ uniform int heldBlockLightValue2;
 
 #include "/common/math.glsl"
 #include "/common/material_ids.glsl"
+#include "/common/snow_surface.glsl"
 #include "/common/pass_classes.glsl"
 
 const int passType = PASS_TERRAIN;
 
 #include "/common/transformations.fsh"
+#include "/common/terrain_receiver.glsl"
 #include "/common/getTorchStrength.vsh"
 #include "/common/getTorchColor.fsh"
+#include "/common/terrain_atmosphere.glsl"
 #include "/common/getSkyAndFogColors.fsh"
 #include "/common/getLightColor.fsh"
 #include "/common/getSubmergedFogColor.glsl"
+#include "/common/blindness_fog.glsl"
+#include "/common/reflection_source_metadata.glsl"
+#include "/common/atmosphere_fog.glsl"
 #include "/common/effect_metadata.glsl"
+#include "/common/emissive_surface.glsl"
+#include "/common/torch_material.glsl"
+#include "/common/lantern_material.glsl"
+#include "/common/campfire_material.glsl"
+#include "/common/furnace_material.glsl"
+#include "/common/pixel_specular.glsl"
+#include "/common/surface_material.glsl"
+#include "/common/surface_ambient_occlusion.glsl"
 #include "/common/getFoliageWindUV.glsl"
+#include "/common/pixel_relief.glsl"
+#include "/common/puddle_opaque.glsl"
 
-#ifdef ENABLE_SHADOWS
+#ifdef YS_SHADOW_DATA_ACTIVE
 uniform mat4 shadowModelView;
 uniform mat4 shadowProjection;
+uniform sampler2D shadowtex0;
 uniform sampler2D shadowtex1;
+uniform sampler2D shadowcolor0;
+#include "/common/shadow_sampling.glsl"
+#endif
 
+#ifdef YS_DIRECTIONAL_LIGHT_ACTIVE
 varying vec3 sunColor;
 varying float diffuse;
 
 #include "/common/getSunStrength.fsh"
 #endif
 
+#include "/common/leaf_transmission.glsl"
+#include "/common/leaf_shadow_exposure.glsl"
+
+#if ENABLE_WATER_CAUSTICS > 0 && defined(OVERWORLD)
+#include "/common/underwater_surface_lighting.glsl"
+#endif
+
 #define fragColor0 gl_FragData[0]
 #define hotMaskOut gl_FragData[1]
 #define infoOut gl_FragData[2]
+#include "/common/end_bloom_geometry.glsl"
+#if defined(IS_IRIS) || !defined(MC_VERSION) || MC_VERSION >= 11605
+#ifndef YS_END_BLOOM_FOREGROUND
+// colortex9Clear=true clears colortex9 before terrain draws; late entity/hand/particle
+// passes still invalidate colortex9. Skipping RGBA32F writes here saves ~150 MB/frame.
+/* DRAWBUFFERS:027 */
+#endif
+#else
+/* DRAWBUFFERS:027 */
+#endif
+#if defined(YS_END_BLOOM_FOREGROUND) && REFLECTIONS > 0 && defined(YS_EXTENDED_MRT)
+#define waterPayloadInvalidOut gl_FragData[3]
+#endif
 
-vec2 rotateBlob(vec2 p, float angle) {
-   float s = sin(angle);
-   float c = cos(angle);
-   return mat2(c, -s, s, c) * p;
-}
-
-float ellipseBlobMask(vec2 p, vec2 center, vec2 radius) {
-   vec2 q = (p - center) / max(radius, vec2(0.001));
-   return 1.0 - smoothstep(0.86, 1.06, length(q));
-}
-
-float roundedRectBlobMask(vec2 p, vec2 center, vec2 halfSize, float radius) {
-   vec2 d = abs(p - center) - halfSize;
-   float dist = length(max(d, 0.0)) + min(max(d.x, d.y), 0.0) - radius;
-   return 1.0 - smoothstep(-0.035, 0.040, dist);
-}
-
-float getPuddleCellShape(vec2 macroCell, vec2 localCoord) {
-   const float PUDDLE_GRID = 96.0;
-
-   float regionGate = max(
-      step(0.60, random(macroCell + vec2(7.0, 19.0))),
-      step(0.76, random(macroCell * 0.5 + vec2(31.0, 11.0)))
-   );
-   if (regionGate < 0.5) return 0.0;
-
-   vec2 macroPixel = floor(localCoord * PUDDLE_GRID);
-   vec2 blobUV = (macroPixel + 0.5) / PUDDLE_GRID;
-
-   vec2 center = vec2(0.5) + (vec2(
-      random(macroCell + vec2(4.0, 24.0)),
-      random(macroCell + vec2(17.0, 8.0))
-   ) - 0.5) * 0.22;
-   float angle = random(macroCell + vec2(28.0, 6.0)) * 6.28318530718;
-   vec2 p = rotateBlob(blobUV - center, angle);
-
-   float shapeSeed = random(macroCell + vec2(9.0, 33.0));
-   float sizeSeedA = random(macroCell + vec2(2.0, 14.0));
-   float sizeSeedB = random(macroCell + vec2(20.0, 6.0));
-   float sizeSeedC = random(macroCell + vec2(12.0, 7.0));
-   float sizeSeedD = random(macroCell + vec2(25.0, 10.0));
-   float puddle = 0.0;
-
-   if (shapeSeed < 0.25) {
-      float main = ellipseBlobMask(p, vec2(0.00, 0.00), vec2(mix(0.30, 0.44, sizeSeedA), mix(0.18, 0.27, sizeSeedB)));
-      float bulgeA = ellipseBlobMask(p, vec2(-0.16, 0.08), vec2(mix(0.14, 0.20, sizeSeedC), mix(0.12, 0.17, sizeSeedD)));
-      float bulgeB = ellipseBlobMask(p, vec2(0.18, -0.05), vec2(mix(0.16, 0.22, sizeSeedB), mix(0.11, 0.16, sizeSeedA)));
-      puddle = max(main, max(bulgeA * 0.94, bulgeB * 0.94));
-   } else if (shapeSeed < 0.50) {
-      float lobeA = ellipseBlobMask(p, vec2(-0.22, 0.04), vec2(mix(0.20, 0.27, sizeSeedA), mix(0.16, 0.21, sizeSeedB)));
-      float lobeB = ellipseBlobMask(p, vec2(0.10, -0.03), vec2(mix(0.25, 0.33, sizeSeedC), mix(0.15, 0.20, sizeSeedD)));
-      float bridge = ellipseBlobMask(p, vec2(-0.04, 0.00), vec2(0.20, 0.12));
-      float tailGate = step(0.42, random(macroCell + vec2(18.0, 29.0)));
-      float tail = ellipseBlobMask(p, vec2(0.30, -0.14), vec2(0.12, 0.09));
-      puddle = max(max(lobeA, lobeB), max(bridge, tail * tailGate * 0.88));
-   } else if (shapeSeed < 0.75) {
-      float armA = roundedRectBlobMask(p, vec2(-0.08, 0.18), vec2(mix(0.28, 0.36, sizeSeedA), 0.12), 0.09);
-      float armB = roundedRectBlobMask(p, vec2(0.18, -0.08), vec2(0.12, mix(0.26, 0.34, sizeSeedB)), 0.09);
-      float elbow = ellipseBlobMask(p, vec2(0.02, 0.02), vec2(0.18, 0.18));
-      float spurGate = step(0.55, random(macroCell + vec2(5.0, 35.0)));
-      float spur = ellipseBlobMask(p, vec2(-0.28, 0.28), vec2(0.12, 0.09));
-      puddle = max(max(armA, armB), max(elbow, spur * spurGate * 0.86));
-   } else {
-      float lobeA = ellipseBlobMask(p, vec2(-0.24, 0.16), vec2(0.18, 0.15));
-      float lobeB = ellipseBlobMask(p, vec2(-0.02, 0.02), vec2(mix(0.22, 0.28, sizeSeedA), mix(0.16, 0.21, sizeSeedB)));
-      float lobeC = ellipseBlobMask(p, vec2(0.22, -0.16), vec2(0.18, 0.14));
-      float tip = ellipseBlobMask(p, vec2(0.36, -0.28), vec2(0.10, 0.08));
-      puddle = max(max(lobeA, lobeB), max(lobeC, tip * 0.84));
-   }
-
-   float satelliteGate = step(0.72, random(macroCell + vec2(22.0, 27.0)));
-   vec2 satellitePos = vec2(
-      mix(-0.34, 0.34, random(macroCell + vec2(30.0, 14.0))),
-      mix(-0.28, 0.28, random(macroCell + vec2(6.0, 25.0)))
-   );
-   float satellite = ellipseBlobMask(p, satellitePos, vec2(0.10, 0.08));
-   puddle = max(puddle, satellite * satelliteGate * 0.84);
-
-   vec2 chunk3 = floor(macroPixel / 3.0);
-   vec2 chunk5 = floor(macroPixel / 5.0);
-   float edgeNoiseA = random(macroCell * 17.0 + chunk3 + vec2(3.0, 23.0));
-   float edgeNoiseB = random(macroCell * 9.0 + chunk5 + vec2(13.0, 5.0));
-   float edgeCut = step(0.18, edgeNoiseA) * mix(0.74, 1.0, step(0.52, edgeNoiseB));
-   float coreMask = smoothstep(0.26, 0.62, puddle);
-   puddle *= mix(edgeCut, 1.0, coreMask);
-   return smoothstep(0.14, 0.52, puddle);
-}
-
-float getPuddleMask(vec3 absWorldPos, vec3 worldGeoNormal, vec2 lightmapUV, vec4 albedo) {
-   #if !defined OVERWORLD || ENABLE_PUDDLES == 0
-      return 0.0;
-   #else
-      if (isLava > 0.5 || foliageWindMask > 0.5 || albedo.a < 0.95) return 0.0;
-
-      float rainMemory = max(rainStrength, wetness);
-      if (rainMemory <= 0.10) return 0.0;
-
-      float coldBiomeMask = 1.0 - smoothstep(0.18, 0.48, clamp(isCold, 0.0, 1.0));
-      float dryWarmBiomeMask = 1.0 - smoothstep(0.18, 0.48, clamp(isWarm, 0.0, 1.0));
-      float biomeWetMask = coldBiomeMask * dryWarmBiomeMask;
-      if (biomeWetMask <= 0.0) return 0.0;
-
-      float wetMask = smoothstep(0.10, 0.30, rainMemory);
-      wetMask *= biomeWetMask;
-
-      float worldUp = clamp(worldGeoNormal.y, 0.0, 1.0);
-      if (worldUp <= 0.93 || lightmapUV.t <= 0.62) return 0.0;
-
-      float flatMask = smoothstep(0.93, 0.995, worldUp);
-      float skyMask = smoothstep(0.62, 0.96, lightmapUV.t);
-      float blockFade = 1.0 - smoothstep(0.34, 0.92, lightmapUV.s);
-      float surfaceMask = flatMask * skyMask * mix(1.0, blockFade, 0.35);
-      if (surfaceMask <= 0.0) return 0.0;
-
-      vec2 macroWorld = absWorldPos.xz / 6.0;
-      vec2 macroCell = floor(macroWorld);
-      vec2 macroFrac = fract(macroWorld);
-      const float CELL_SPILL = 0.22;
-
-      float puddle = getPuddleCellShape(macroCell, macroFrac);
-
-      bool sampleLeft = macroFrac.x < CELL_SPILL;
-      bool sampleRight = macroFrac.x > 1.0 - CELL_SPILL;
-      bool sampleDown = macroFrac.y < CELL_SPILL;
-      bool sampleUp = macroFrac.y > 1.0 - CELL_SPILL;
-
-      if (sampleLeft) {
-         puddle = max(puddle, getPuddleCellShape(macroCell + vec2(-1.0, 0.0), macroFrac + vec2(1.0, 0.0)));
-      }
-      if (sampleRight) {
-         puddle = max(puddle, getPuddleCellShape(macroCell + vec2(1.0, 0.0), macroFrac - vec2(1.0, 0.0)));
-      }
-      if (sampleDown) {
-         puddle = max(puddle, getPuddleCellShape(macroCell + vec2(0.0, -1.0), macroFrac + vec2(0.0, 1.0)));
-      }
-      if (sampleUp) {
-         puddle = max(puddle, getPuddleCellShape(macroCell + vec2(0.0, 1.0), macroFrac - vec2(0.0, 1.0)));
-      }
-      if (sampleLeft && sampleDown) {
-         puddle = max(puddle, getPuddleCellShape(macroCell + vec2(-1.0, -1.0), macroFrac + vec2(1.0, 1.0)));
-      }
-      if (sampleLeft && sampleUp) {
-         puddle = max(puddle, getPuddleCellShape(macroCell + vec2(-1.0, 1.0), macroFrac + vec2(1.0, -1.0)));
-      }
-      if (sampleRight && sampleDown) {
-         puddle = max(puddle, getPuddleCellShape(macroCell + vec2(1.0, -1.0), macroFrac + vec2(-1.0, 1.0)));
-      }
-      if (sampleRight && sampleUp) {
-         puddle = max(puddle, getPuddleCellShape(macroCell + vec2(1.0, 1.0), macroFrac - vec2(1.0, 1.0)));
-      }
-
-      puddle *= surfaceMask * wetMask;
-      return floor(puddle * 4.0 + 0.5) * 0.25;
-   #endif
-}
+#if defined(OVERWORLD) && defined(IS_GBUFFERS_TERRAIN) && ENABLE_PUDDLES > 0
+#include "/common/puddle_mask.glsl"
+#endif
 
 void main() {
-   vec2 sampleUV = getFoliageWindUV(texUV);
-   vec4 albedo = texture2D(texture, sampleUV);
+   #if defined(YS_END_BLOOM_FOREGROUND) && REFLECTIONS > 0 && defined(YS_EXTENDED_MRT)
+      waterPayloadInvalidOut = vec4(0.0);
+   #endif
+   // Decode the categorical varying once at the fragment boundary. Reusing
+   // the same integer payload keeps foliage, leaf AO and specular in agreement.
+   float surfaceMaterialId = getDecodedMaterialId(materialId);
+   surfaceMaterialId = getSnowSurfaceShadingMaterial(surfaceMaterialId);
+   TerrainReceiverDerivatives receiverDerivatives = getTerrainReceiverDerivatives(
+      worldPos, surfaceLocalUV, color, lightUV, fogMix);
+   vec2 pixelationOffset = getTerrainTexelOffset(texture, texUV, receiverDerivatives, 1.0);
+   // Only snapped skylight participates in wind/coverage. Other receiver
+   // arithmetic is unnecessary for transparent holes, but its derivatives
+   // must still include those lanes in the full quad captured above.
+   float windSkyUV = clamp(snapToTexel(lightUV.y, pixelationOffset,
+      receiverDerivatives.lightDx.y, receiverDerivatives.lightDy.y), 0.0, 1.0);
+   vec2 sampleUV = getFoliageWindUV(texUV, (windSkyUV - 0.03125) * (16.0 / 15.0),
+                                    worldPos.xz + cameraPosition.xz, rainStrength);
+   vec4 albedo = getFoliageTexture(texture, texUV, sampleUV);
    if (albedo.a < 0.1) {
       discard;
    }
 
-   vec2 pixelationOffset = ComputeTexelOffset(texture, texUV);
-   vec2 runtimeLightUV = clamp(TexelSnap(lightUV, pixelationOffset), 0.0, 1.0);
+   vec3 worldGeoNormal = safeNormalize(mat3(gbufferModelViewInverse) * normal, vec3(0.0, 1.0, 0.0));
+   vec3 texelPlayerPos = snapToTexel(worldPos, pixelationOffset,
+      receiverDerivatives.positionDx, receiverDerivatives.positionDy);
+   #if LIGHT_PIXEL_DENSITY > 0
+      #if LIGHT_PIXEL_DENSITY == 16
+         vec2 lightOffset = pixelationOffset;
+         vec3 lightPlayerPos = texelPlayerPos;
+      #else
+         vec2 lightOffset = getTerrainTexelOffset(texture, texUV, receiverDerivatives,
+            float(LIGHT_PIXEL_DENSITY) / 16.0);
+         vec3 lightPlayerPos = snapToTexel(worldPos, lightOffset,
+            receiverDerivatives.positionDx, receiverDerivatives.positionDy);
+      #endif
+   #else
+      vec2 lightOffset = vec2(0.0);
+      vec3 lightPlayerPos = worldPos;
+   #endif
+   #if SPECULAR_PIXEL_SIZE == 1
+      vec3 specularPlayerPos = texelPlayerPos;
+   #else
+      vec3 specularPlayerPos = snapToTexel(worldPos,
+         getTerrainTexelOffset(texture, texUV, receiverDerivatives, 1.0 / float(SPECULAR_PIXEL_SIZE)),
+         receiverDerivatives.positionDx, receiverDerivatives.positionDy);
+   #endif
+   vec2 runtimeLightUV = clamp(snapToTexel(lightUV, lightOffset,
+      receiverDerivatives.lightDx, receiverDerivatives.lightDy), 0.0, 1.0);
+   // Vertex tint and baked AO must use the same atlas centre. Leaving RGB
+   // interpolated retained smooth triangle gradients inside otherwise snapped
+   // light texels, especially on biome-tinted blocks.
+   vec4 texelVertexColor = clamp(snapToTexel(color, pixelationOffset,
+      receiverDerivatives.colorDx, receiverDerivatives.colorDy), 0.0, 1.0);
+   // Keep the final fog blend on the same texture receiver as surface light.
+   // This also covers underwater fog; its scalar varying remained smooth
+   // inside a texel after the material/AO inputs had already been snapped.
+   float surfaceFogMix = clamp(snapToTexel(fogMix, pixelationOffset,
+      receiverDerivatives.fogDx, receiverDerivatives.fogDy), 0.0, 1.0);
+   float ambientOcclusion = texelVertexColor.a;
+   #if defined(THE_NETHER) && NETHER_LAVA_STABILIZATION > 0
+   albedo.rgb *= 1.0 + lavaFrameAdjustment;
+   #endif
+   vec4 unlitTexel = albedo;
+   albedo.rgb *= texelVertexColor.rgb;
 
-   vec4 ambient = texture2D(lightmap, vec2(AMBIENT_UV.s, runtimeLightUV.t));
 
-   #ifdef GLOWING_ORES
-      ambient.rgb = mix(
-         ambient.rgb,
-         vec3(1.0, 0.9, 0.9),
-         isOre * 0.3333 * squaredLength(rescale(albedo.rgb, vec3(0.59), vec3(1.0)))
-      );
+   vec4 ambient = vec4(0.0);
+   #ifndef OVERWORLD
+   ambient = texture2D(lightmap, vec2(AMBIENT_UV.s, runtimeLightUV.t));
    #endif
 
-   albedo.rgb *= color.rgb;
-
-   vec3 playerPos = worldPos;
-   float playerDist = length(playerPos);
-   vec3 viewPos = world2screen(playerPos);
-   #ifdef HAND_DYNAMIC_LIGHTING
-      float heldLightDistDenom = pow2(playerDist + 1.5);
+   float dayBright = smoothstep(-0.06, 0.10, dot(sunVec, upVec));
+   float surfaceShadowVisibility = 1.0;
+   #ifdef YS_LEAF_SHADOW_EXPOSURE_ACTIVE
+      float leafShadowExposure = 1.0;
+      if (surfaceMaterialId == 10061.0 && dayBright > 0.0 && isEyeInWater == 0)
+         leafShadowExposure = getLeafShadowExposure(runtimeLightUV);
    #endif
-   float dayBright = max(sin(timeAngle * 6.28318530718), 0.0);
-
-   #ifdef ENABLE_SHADOWS
-      float sunStrength = max(0.75 * isLava, getSunStrength() * dayBright);
-      float shadowFactor = 1.0 - sunStrength;
-
-      const float SHADOW_MAX_BLACKNESS = 0.6;
-      vec3 shadowColor = vec3(1.0);
-
-      ambient.rgb *= shadowColor * (1.0 - shadowFactor * SHADOW_MAX_BLACKNESS);
-
-      float blueness = shadowFactor * SHADOW_BLUENESS;
-      ambient.g *= 1.0 + 0.3333 * blueness;
-      ambient.b *= 1.0 + blueness;
-
-      float sunBrightness = max(0.0, SUN_BRIGHTNESS - 0.5 * pow3(luma(albedo.rgb)));
-      ambient.rgb += (sunBrightness * sunStrength) * sunColor;
+   #ifdef YS_DIRECTIONAL_LIGHT_ACTIVE
+      float sampledSunStrength;
+      vec2 cachedShadowMapUV = vec2(-1.0);
+      float cachedShadowNormDist = 2.0;
+      #ifdef YS_LEAF_SHADOW_EXPOSURE_ACTIVE
+      if (leafShadowExposure <= 0.00001) {
+         // The crown interior receives ambient/AO and torch light. No shadow
+         // queries are needed for its absent direct leaf-light contribution.
+         surfaceShadowVisibility = 0.0;
+         sampledSunStrength = 0.0;
+      } else {
+      #endif
+      // YS_SURFACE_ZERO_WORK_CONTEXT
+      #ifdef YS_SHADOW_MAP_ACTIVE
+         ShadowPixelContext shadowPixelContext = getShadowPixelContextFromNormal(
+            worldPos, receiverDerivatives.positionDx, receiverDerivatives.positionDy, worldGeoNormal);
+         shadowPixelContext.leafReceiver = float(surfaceMaterialId == 10061.0);
+         #if SHADOW_PIXEL > 0
+         #if SHADOW_PIXEL == 16
+         vec3 shadowSamplePos = texelPlayerPos;
+         #else
+         vec3 shadowSamplePos = snapToTexel(worldPos,
+            getTerrainTexelOffset(texture, texUV, receiverDerivatives, float(SHADOW_PIXEL) / 16.0),
+            receiverDerivatives.positionDx, receiverDerivatives.positionDy);
+         #endif
+         shadowPixelContext.textureSamplePosition = shadowSamplePos;
+         shadowPixelContext.hasTextureSample = 1.0;
+         #endif
+      #endif
+      #ifdef YS_SHADOW_MAP_ACTIVE
+         getSunLightingWithUV(dayBright, shadowPixelContext,
+                              sampledSunStrength, surfaceShadowVisibility,
+                              cachedShadowMapUV, cachedShadowNormDist);
+      #else
+         getSunLighting(dayBright, sampledSunStrength, surfaceShadowVisibility);
+      #endif
+      #ifdef YS_LEAF_SHADOW_EXPOSURE_ACTIVE
+         surfaceShadowVisibility *= leafShadowExposure;
+      }
+      #endif
    #endif
 
-   const int bands = 16;
-   float bandSize = 1.0 / float(bands);
-   float bandBase = floor(fogMix * bands) * bandSize;
-   float posInBand = fract(fogMix * bands);
-   float dither = bayer4(gl_FragCoord.xy / 2.0);
-   float ditheredFog = bandBase + (posInBand > dither ? bandSize : 0.0);
+   vec2 lmCoordM = runtimeLightUV;
+   float blockLight = runtimeLightUV.s;
+   vec3 normalM = normal;
+   vec3 shadowMult = vec3(1.0);
+   vec3 worldShadingNormal = worldGeoNormal;
+   #if defined OVERWORLD && ENABLE_PIXEL_RELIEF > 0
+      if (runtimeLightUV.y > 0.04)
+         worldShadingNormal = getPixelReliefNormalFromDerivatives(texture, texUV, foliageSpriteBounds,
+            unlitTexel, worldGeoNormal, surfaceMaterialId, hotGlowSourceMask,
+            receiverDerivatives.positionDx, receiverDerivatives.positionDy,
+            receiverDerivatives.uvDx, receiverDerivatives.uvDy);
+      if (any(notEqual(worldShadingNormal, worldGeoNormal)) || dot(normalM, normalM) <= 1e-20)
+         normalM = safeNormalize(mat3(gbufferModelView) * worldShadingNormal, vec3(0.0, 0.0, 1.0));
+   #endif
+   float puddleMask = 0.0;
+   #if defined(OVERWORLD) && defined(IS_GBUFFERS_TERRAIN) && ENABLE_PUDDLES > 0
+      puddleMask = getPuddleMask(worldPos + cameraPosition, worldGeoNormal, lmCoordM, albedo.a, materialId);
+   #endif
 
-   vec3 viewRay = viewPos / max(playerDist, 0.0001);
+   vec3 albedoUnlit = albedo.rgb;
+   #ifdef OVERWORLD
+      float foliageAmount = getSurfaceFoliageAmount(surfaceMaterialId);
+      float leafAmount = float(surfaceMaterialId == 10061.0);
+      float leafSelfTransmission = 0.0;
+      if (leafAmount > 0.0 && isEyeInWater == 0 && dayBright > 0.001
+          && FOLIAGE_TRANSLUCENCY > 0.0 && surfaceShadowVisibility < LEAF_SELF_TRANSMISSION_MAX
+          #ifdef YS_LEAF_SHADOW_EXPOSURE_ACTIVE
+          && leafShadowExposure > 0.00001
+          && surfaceShadowVisibility < LEAF_SELF_TRANSMISSION_MAX * leafShadowExposure
+          #endif
+          && lmCoordM.y > 0.05)
+         leafSelfTransmission = getLeafSelfTransmission(texelPlayerPos, worldGeoNormal);
+      #ifdef YS_LEAF_SHADOW_EXPOSURE_ACTIVE
+         leafSelfTransmission *= leafShadowExposure;
+      #endif
+      vec3 foliageBacklight;
+      ambient.rgb = getSurfaceSkyLighting(normalM, worldShadingNormal, texelPlayerPos,
+         lmCoordM, surfaceShadowVisibility, foliageAmount, leafAmount,
+         leafSelfTransmission, foliageBacklight);
+      foliageBacklight *= mix(1.0, getSurfaceLeafTexelTransmission(unlitTexel.rgb), leafAmount);
+   #else
+      doLighting(albedo, shadowMult, normalM, worldGeoNormal, lmCoordM);
+   #endif
+
+   // Source radiance is authored texture light, not reflected sunlight or AO.
+   // Classify once here and reuse the same support for heat/bloom metadata.
+   bool hasSourceMaterial = emissiveColorFamily > 0.0;
+   #if ENABLE_ORE_GLOW > 0
+      hasSourceMaterial = hasSourceMaterial || isGemOreBlock(surfaceMaterialId);
+   #endif
+   torchStrength = getTorchStrength(blockLight);
+   vec3 emissiveColor = vec3(0.0);
+   vec4 emissiveSurface = vec4(0.0);
+   vec2 torchSurface = vec2(0.0);
+   vec2 lanternSurface = vec2(0.0);
+   vec2 torchMaterialLight = vec2(torchStrength, 0.0);
+   if (hasSourceMaterial) {
+      emissiveColor = getEmissiveSourceColor(surfaceMaterialId, unlitTexel.rgb, albedoUnlit);
+      emissiveSurface = getEmissiveSurfaceResponse(surfaceMaterialId,
+         emissiveColor, albedo.a, vec3(hotSourceMask, hotGlowSourceMask, emissiveColorFamily));
+      torchSurface = getTorchSurfaceResponse(surfaceMaterialId, unlitTexel.rgb, albedo.a);
+      lanternSurface = getLanternSurfaceResponse(surfaceMaterialId, unlitTexel.rgb, albedo.a);
+      float torchLocalY = snapToTexel(surfaceLocalUV.y, pixelationOffset,
+         receiverDerivatives.uvDx.y, receiverDerivatives.uvDy.y);
+      torchMaterialLight = getTorchMaterialLight(torchStrength, torchSurface,
+         torchLocalY, 0.5 * (foliageSpriteBounds.w - foliageSpriteBounds.y), worldGeoNormal);
+      torchStrength = torchMaterialLight.x;
+      torchStrength = getCampfireBlockStrength(surfaceMaterialId, torchStrength,
+         lightPlayerPos + cameraPosition, emissiveSurface.z);
+      torchStrength = getFurnaceBlockStrength(surfaceMaterialId, torchStrength, emissiveSurface.z);
+   }
+   vec3 torchContrib = getTorchColorAt(ambient.rgb, torchStrength, lightPlayerPos,
+      lmCoordM.y, worldGeoNormal);
+   torchContrib = max(torchContrib, getTorchShaftLighting(torchMaterialLight.y));
+
+   #if defined(THE_NETHER) && !defined(IS_GBUFFERS_HAND)
+      ambient.rgb = getNetherCavernAmbient(ambient.rgb, runtimeLightUV.x, 1.0, isEyeInWater);
+      ambient.rgb = max(ambient.rgb, vec3(0.72, 0.66, 0.62) * clamp(nightVision, 0.0, 1.0));
+   #endif
+   #ifdef THE_END
+      ambient.rgb = getEndAmbient(ambient.rgb);
+   #endif
+   albedo.rgb *= ambient.rgb;
+   albedo.rgb += albedoUnlit * torchContrib;
+   #ifdef OVERWORLD
+      // Plant blades receive light through their thin body. Ease only their
+      // baked AO; opaque block creases retain the texel-snapped occlusion.
+      ambientOcclusion = getSurfaceAmbientOcclusion(
+         ambientOcclusion, foliageAmount, surfaceMaterialId);
+      albedo.rgb *= pow2(1.0 - darknessLightFactor);
+   #endif
+   albedo.rgb *= ambientOcclusion;
+   #ifdef OVERWORLD
+      albedo.rgb += getSurfaceFoliageTransmissionTint(albedoUnlit)
+         * foliageBacklight * ambientOcclusion * pow2(1.0 - darknessLightFactor);
+   #endif
+   if (hasSourceMaterial) {
+      albedo.rgb = getTorchSourceRadiance(albedo.rgb, albedoUnlit, torchSurface.y, lmCoordM.y);
+      albedo.rgb = getLanternSourceRadiance(albedo.rgb, albedoUnlit, lanternSurface.y);
+      albedo.rgb = getMaterialSourceRadiance(albedo.rgb, emissiveColor, emissiveSurface, surfaceMaterialId);
+   }
+
+   #if ENABLE_WATER_CAUSTICS > 0 && defined(OVERWORLD)
+      if (WATER_CAUSTICS_STRENGTH > 0.0 && surfaceShadowVisibility > 0.0
+          && dayBright > 0.0
+          && lmCoordM.y > 0.015 && albedo.a >= 0.94 && hotGlowSourceMask < 0.99) {
+         vec3 worldLightDirection = mat3(gbufferModelViewInverse) * sunVec;
+         if (dot(worldGeoNormal, worldLightDirection) > 0.02) {
+            bool mayHaveWaterAbove = true;
+            #if defined(YS_DIRECTIONAL_LIGHT_ACTIVE) && defined(YS_FAST_SURFACE_SHADOW_FILTER) && defined(YS_SHADOW_MAP_ACTIVE)
+               if (cachedShadowNormDist < 1.0 && cachedShadowMapUV.x >= 0.0) {
+                  mayHaveWaterAbove = hasWaterMarkerAtShadowUV(cachedShadowMapUV);
+               } else if (cachedShadowNormDist >= 1.0 && cachedShadowNormDist < 1.5) {
+                  mayHaveWaterAbove = false;
+               }
+            #endif
+            if (mayHaveWaterAbove) {
+               vec3 causticColor = addUnderwaterSurfaceCaustics(
+                  albedo.rgb,
+                  albedoUnlit,
+                  texelPlayerPos + cameraPosition,
+                  worldGeoNormal,
+                  worldLightDirection,
+                  lightColor,
+                  fogColor,
+                  lmCoordM.y,
+                  dayBright,
+                  rainStrength,
+                  albedo.a,
+                  frameTimeCounter,
+                  surfaceShadowVisibility,
+                  WATER_CAUSTICS_STRENGTH
+               );
+               float causticReceiver = 1.0
+                  - clamp(hotGlowSourceMask, 0.0, 1.0) * 0.92;
+               albedo.rgb = mix(albedo.rgb, causticColor, causticReceiver);
+            }
+         }
+      }
+   #endif
+
+   // A broad dielectric sun response is present on ordinary blocks, while
+   // exposed wet top faces become smoother. This is evaluated in the material
+   // pass, so it follows real block normals instead of drawing a screen-space
+   // circular spot.
+   #if defined OVERWORLD && ENABLE_SPECULAR > 0
+      // YS_SURFACE_ZERO_WORK_SPECULAR
+      float skyAccess = dayBright > 0.0 ? getSurfaceSpecularSkyAccess(lmCoordM.y) : 0.0;
+      if (surfaceShadowVisibility > 0.0 && skyAccess > 0.0) {
+         float rainExposure = smoothstep(0.52, 0.92, lmCoordM.y);
+         float upFacing = smoothstep(0.12, 0.94, worldGeoNormal.y);
+         float rainFilm = smoothstep(0.08, 0.82, max(rainStrength, wetness))
+                        * rainExposure * upFacing * step(0.001, WET_SPECULAR_STRENGTH);
+         float emitterResponse = 1.0 - clamp(hotGlowSourceMask, 0.0, 1.0) * 0.92;
+         SurfaceSpecularMaterial surfaceMaterial = getSurfaceSpecularMaterial(
+            surfaceMaterialId, unlitTexel.rgb, worldGeoNormal);
+         SurfaceSpecularMaterial wetMaterial = getWetSurfaceSpecularMaterial(surfaceMaterialId);
+         float roughness = mix(surfaceMaterial.roughness,
+            min(surfaceMaterial.roughness, wetMaterial.roughness), rainFilm);
+         float baseReflectance = mix(surfaceMaterial.baseReflectance, wetMaterial.baseReflectance, rainFilm);
+         float dryStrength = SPECULAR_STRENGTH * surfaceMaterial.strength;
+         float wetStrength = WET_SPECULAR_STRENGTH * wetMaterial.strength * rainFilm;
+         float directVisibility = dayBright * surfaceShadowVisibility * skyAccess
+                                * getRainSurfaceTransmission(
+                                   getAtmosphereWeatherAmount(rainStrength, rainFactor),
+                                   1.0 - getInteriorLightingWeight(lmCoordM.y),
+                                   1.0 - rainStrength * 0.78)
+                                * float(SUN_BRIGHTNESS > 0.0 || MOON_BRIGHTNESS > 0.0);
+         float puddleOverlap = 1.0 - puddleMask * 0.72;
+         float maximumContribution = (dryStrength + wetStrength)
+                                   * directVisibility * emitterResponse
+                                   * puddleOverlap * ambientOcclusion;
+         if (maximumContribution > 0.001) {
+            vec3 worldSpecularNormal = getSurfaceSpecularNormalWorld(
+               worldGeoNormal, worldShadingNormal);
+            vec3 viewSpecularNormal = normalize(
+               mat3(gbufferModelView) * worldSpecularNormal);
+            float specularTerm = getPixelSpecularTerm(
+               viewSpecularNormal, sunVec, -playerToView(specularPlayerPos),
+               roughness, baseReflectance, dot(sunVec, upVec));
+            vec3 specularColor = getSpecularLightColor(sunColor, lightColor);
+            albedo.rgb += specularColor * specularTerm * maximumContribution;
+         }
+      }
+   #endif
+
+   float rainAmtFog = 0.0;
+   #ifdef OVERWORLD
+      if (isEyeInWater == 0) rainAmtFog = getRainAtmosphereAmount(rainStrength, rainFactor);
+   #endif
+
+   float fogMixFinal = surfaceFogMix;
+   fogMixFinal = applyRainFogDensity(fogMixFinal, rainAmtFog, 0.22, 0.76, 0.36);
+   fogMixFinal = getStyledFogAmount(fogMixFinal, gl_FragCoord.xy);
+   vec3 viewPos = playerToView(texelPlayerPos);
+   // Sky/fog choose their own shared artistic grid inside the atmosphere helper.
+   float dither = 0.5;
+
+   vec3 viewRay = viewPos / max(length(viewPos), 0.0001);
    float VoU = clamp(dot(viewRay, upVec), 0.0, 1.0);
    float VoL = clamp(dot(viewRay, sunVec), 0.0, 1.0);
-   float rainAmtFog = max(rainStrength, rainFactor);
-   float lowSun = 1.0 - dayBright;
-   float sunDirDamp = rainAmtFog * mix(0.42, 0.82, lowSun);
-   float VoLfog = mix(VoL, VoL * 0.22, sunDirDamp);
-
-   vec3 finalFogColor;
+   vec3 finalFogColor = fogColor;
    if (isEyeInWater != 0) {
       finalFogColor = getSubmergedFogColor(isEyeInWater, fogColor);
    }
    #if defined OVERWORLD
       else {
-         finalFogColor = getSky(VoU, VoLfog, dither);
-         vec3 rainSkyOvercast = mix(skyColor, fogColor, 0.45);
-         rainSkyOvercast = mix(rainSkyOvercast, vec3(luma(rainSkyOvercast)), 0.35);
-         finalFogColor = mix(finalFogColor, rainSkyOvercast, rainAmtFog * 0.58);
+         // Match gbuffers_skybasic exactly. Weather already lives inside the
+         // shared atmosphere state, so it must not warp the light direction a
+         // second time only for terrain fog.
+         finalFogColor = getSky(VoU, VoL, dither);
+      }
+   #elif defined THE_NETHER
+      if (isEyeInWater == 0) {
+         finalFogColor = getNetherAirFogColor(fogColor);
       }
    #else
       if (isEyeInWater == 0) {
@@ -318,80 +474,39 @@ void main() {
       }
    #endif
 
-   vec2 lmCoordM = runtimeLightUV;
-   float blockLight = runtimeLightUV.s;
-   vec3 normalM = normal;
-   vec3 shadowMult = vec3(1.0);
-   vec3 worldGeoNormal = mat3(gbufferModelViewInverse) * normal;
-   float puddleMask = 0.0;
-   #if defined OVERWORLD && ENABLE_PUDDLES > 0
-      vec3 absWorldPos = worldPos + cameraPosition;
-      puddleMask = getPuddleMask(absWorldPos, worldGeoNormal, lmCoordM, albedo);
-   #endif
-
-   vec3 albedoUnlit = albedo.rgb;
-   doLighting(albedo, shadowMult, normalM, worldGeoNormal, lmCoordM);
-
-   float ambientOcclusion = TexelSnap(color.a, pixelationOffset);
-   torchStrength = getTorchStrength(blockLight);
-   vec3 torchContrib = getTorchColor(ambient.rgb);
-
-   albedo.rgb *= ambient.rgb;
-   albedo.rgb += albedoUnlit * torchContrib;
-   albedo.rgb *= ambientOcclusion;
-
-   float fogMixFinal = clamp(ditheredFog, 0.0, 1.0);
-   float rainFogBoost = rainAmtFog * smoothstep(0.22, 0.76, fogMixFinal) * 0.36;
-   fogMixFinal = clamp(fogMixFinal + rainFogBoost, 0.0, 1.0);
-   float rainReliefKill = rainAmtFog * smoothstep(0.26, 0.84, fogMixFinal);
-   albedo.rgb = mix(albedo.rgb, vec3(luma(albedo.rgb)), rainReliefKill * 0.84);
+   albedo.rgb = applyRainFogDesaturation(albedo.rgb, rainAmtFog, fogMixFinal, 0.26, 0.84, 1.0);
    albedo.rgb = mix(albedo.rgb, finalFogColor, fogMixFinal);
+   albedo.rgb = applyBlindnessFog(albedo.rgb, length(viewPos));
+
+   #if defined(OVERWORLD) && ENABLE_PUDDLES > 0 && REFLECTIONS == 0
+      albedo.rgb = applyOpaquePuddleMaterial(albedo.rgb, puddleMask, worldPos,
+         fogMixFinal, surfaceShadowVisibility);
+   #endif
 
    float hotMaskHaze = 0.0;
    float hotMaskGlow = 0.0;
-   float torchEnergy = luma(albedoUnlit * torchContrib);
-   float lightAreaMask = clamp(max(blockLight * 1.15, torchEnergy * 10.0), 0.0, 1.0);
-   #ifdef HAND_DYNAMIC_LIGHTING
-      float heldMask = 0.0;
-      if (heldBlockLightValue > 0) {
-         heldMask = min(1.0, float(heldBlockLightValue) / heldLightDistDenom);
-      }
-      lightAreaMask = max(lightAreaMask, heldMask * 1.55);
-   #endif
-   if (max(hotSourceMask, hotGlowSourceMask) > 0.0) {
-      float hotLum = luma(albedo.rgb);
-      float hotWarm = albedo.r / max(albedo.g * 0.70 + albedo.b * 0.30, 0.001);
-      float hotSat = length(albedo.rgb - vec3(hotLum));
-      float hotColorMask =
-         smoothstep(1.08, 2.45, hotWarm) *
-         smoothstep(0.04, 0.95, hotLum) *
-         smoothstep(0.03, 0.42, hotSat);
-      float hotTorchMask =
-         smoothstep(1.30, 2.80, hotWarm) *
-         smoothstep(0.16, 0.80, albedo.r - albedo.g) *
-         smoothstep(0.06, 0.65, albedo.g - albedo.b) *
-         smoothstep(0.14, 1.05, hotLum) *
-         smoothstep(0.07, 0.45, hotSat);
-      float hotLanternMask =
-         smoothstep(0.18, 1.05, hotLum) *
-         smoothstep(1.02, 2.20, hotWarm) *
-         smoothstep(0.02, 0.30, hotSat);
-      float strongHotSource = smoothstep(0.85, 0.95, hotSourceMask);
-      float hotFloor = strongHotSource * 0.28;
-      float torchLikeSource = smoothstep(0.45, 0.62, hotSourceMask) * (1.0 - smoothstep(0.62, 0.82, hotSourceMask));
-      float lanternLikeSource = smoothstep(0.78, 0.88, hotSourceMask);
-      float refinedHotMask = max(hotColorMask, hotFloor);
-      refinedHotMask = mix(refinedHotMask, hotTorchMask, torchLikeSource);
-      refinedHotMask = mix(refinedHotMask, max(hotLanternMask, hotFloor * 0.75), lanternLikeSource);
-      float alphaGate = step(0.1, albedo.a);
-      hotMaskHaze = hotSourceMask * refinedHotMask * alphaGate;
-      hotMaskGlow = hotGlowSourceMask * max(refinedHotMask, hotLanternMask) * alphaGate;
+   vec2 surfaceEffects = emissiveSurface.xy;
+   if (hasSourceMaterial) {
+      surfaceEffects = getTorchMaterialEffects(surfaceEffects, torchSurface,
+      hotSourceMask, hotGlowSourceMask, lmCoordM.y);
+      surfaceEffects = getLanternMaterialEffects(surfaceEffects, lanternSurface,
+      hotSourceMask, hotGlowSourceMask);
    }
+   hotMaskHaze = surfaceEffects.x;
+   hotMaskGlow = surfaceEffects.y;
 
    float effectMaskData = encodeEffectMetadata(puddleMask, 0.0, 0.0);
+   #if defined(THE_NETHER) && ENABLE_COLORED_LIGHTING > 0
+      effectMaskData = encodeNetherLavaReceiver(isLava);
+   #endif
 
-   /* DRAWBUFFERS:027 */
    fragColor0 = albedo;
-   hotMaskOut = vec4(hotMaskHaze, hotMaskGlow, lightAreaMask, effectMaskData);
-   infoOut = vec4(0.0);
+   #ifdef YS_END_BLOOM_FOREGROUND
+       endGeometryColor = albedo;
+   #endif
+   hotMaskOut = vec4(hotMaskHaze, hotMaskGlow, 0.0, effectMaskData);
+   // Capture this exact geometric axis before translucents overwrite metadata.
+   // It bounds reflected colour filtering, not a guessed back-face rejection.
+   infoOut = vec4(0.5, encodeReflectionSourceAxis(worldGeoNormal),
+      getSurfaceTwoSidedFoliageAmount(surfaceMaterialId), fogMixFinal);
 }

@@ -14,7 +14,5 @@ void main() {
    position = (gbufferModelViewInverse * vec4(position, 1.0)).xyz;
 
    gl_Position = gl_ProjectionMatrix * gbufferModelView * vec4(position, 1.0);
-   gl_FogFragCoord = length(position);
-
    color = gl_Color;
 }
